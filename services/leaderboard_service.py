@@ -1102,6 +1102,7 @@ def award_lines(
     lines: list[tuple[str, str | None]] = []
     highlight_cutoff = recent_highlight_cutoff_ts()
     should_highlight_recent = award_type in {
+        "MANUAL",
         "ACE",
         "GOLDEN_WRENCH",
         "SAFETY_S",
@@ -1133,13 +1134,19 @@ def award_lines(
 
         earned_at = int(row.get("earned_at") or 0)
         source_event_id = row.get("source_event_id")
+        source_event_scheduled_at = row.get("source_event_scheduled_at")
+        highlight_timestamp = (
+            int(source_event_scheduled_at)
+            if award_type == "MANUAL" and source_event_scheduled_at is not None
+            else earned_at
+        )
 
         is_latest_event = (
             latest_event_id is not None
             and source_event_id is not None
             and int(source_event_id) == int(latest_event_id)
         )
-        is_recent = should_highlight_recent and earned_at >= highlight_cutoff
+        is_recent = should_highlight_recent and highlight_timestamp >= highlight_cutoff
 
         highlight: str | None = None
         if is_latest_event:

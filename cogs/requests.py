@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from config import INSTRUCTOR_ROLE, MIN_VTOL_HOURS, TIME_OPTIONS
 
@@ -25,6 +25,7 @@ from services.qual_request_review_service import (
 from services.qualification_record_service import (
     QualAttemptRecord,
     get_qualification_attempts_for_user,
+    timezone_for_user,
 )
 from services.ping_cooldown_service import (
     check_ping_cooldown,
@@ -39,7 +40,10 @@ from services.private_view_service import (
 from services.permission_service import (
     require_instructor_command,
     member_is_admin,
+    member_is_instructor,
+    instructor_role_ids,
 )
+from cogs.qualification_record import open_filing_cabinet_for_user
 
 
 ORDER_OPTIONS = [
@@ -80,17 +84,18 @@ ANSI_GREEN = "\u001b[32m"
 ANSI_YELLOW = "\u001b[33m"
 
 
+# In-memory, one-shot reminders. These intentionally reset on bot restart.
+request_ready_notifications: dict[tuple[int, int], tuple[int, int]] = {}
+
+
 def has_instructor_role(member: discord.Member) -> bool:
     if member_is_admin(member):
         return True
-    return any(role.id == INSTRUCTOR_ROLE for role in member.roles)
+    return member_is_instructor(member)
 
 
 def instructor_mention() -> str:
-    if INSTRUCTOR_ROLE:
-        return f"<@&{INSTRUCTOR_ROLE}>"
-
-    return "@instructor"
+    return " ".join(f"<@&{role_id}>" for role_id in sorted(instructor_role_ids())) or "@instructor"
 
 
 def time_label(value: str | None) -> str:
@@ -394,14 +399,14 @@ class QualRequestReviewSession:
             self.selected_index = 0
             return
 
-        self.selected_index = max(0, self.selected_index - 1)
+        self.selected_index = (self.selected_index - 1) % len(self.requests)
 
     def move_next(self):
         if not self.requests:
             self.selected_index = 0
             return
 
-        self.selected_index = min(len(self.requests) - 1, self.selected_index + 1)
+        self.selected_index = (self.selected_index + 1) % len(self.requests)
 
     def get_window(self) -> tuple[int, int]:
         total = len(self.requests)
@@ -648,7 +653,59 @@ def build_applicant_info(selected: QualRequestRecord) -> str:
     )
 
 
-def build_availability_info(selected: QualRequestRecord) -> str:
+def converted_availability_window(
+    request: QualRequestRecord,
+    viewer_timezone: str | None,
+) -> str | None:
+    if not request.availability_start or not request.availability_end:
+        return None
+
+    try:
+        applicant_zone = safe_zoneinfo(request.timezone)
+        viewer_zone = safe_zoneinfo(viewer_timezone)
+        local_date = datetime.now(applicant_zone)
+        start_hour, start_minute = map(int, request.availability_start.split(":"))
+        end_hour, end_minute = map(int, request.availability_end.split(":"))
+        start = local_date.replace(
+            hour=start_hour,
+            minute=start_minute,
+            second=0,
+            microsecond=0,
+        ).astimezone(viewer_zone)
+        end = local_date.replace(
+            hour=end_hour,
+            minute=end_minute,
+            second=0,
+            microsecond=0,
+        ).astimezone(viewer_zone)
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        return None
+
+    start_label = start.strftime("%I %p").lstrip("0")
+    end_label = end.strftime("%I %p").lstrip("0")
+    return f"{start_label} - {end_label}"
+
+
+def availability_window_text(
+    request: QualRequestRecord,
+    viewer_timezone: str | None,
+) -> str:
+    applicant_window = (
+        f"{time_label(request.availability_start)} → "
+        f"{time_label(request.availability_end)}"
+    )
+    converted_window = converted_availability_window(request, viewer_timezone)
+
+    if converted_window is None:
+        return applicant_window
+
+    return f"{applicant_window} ({converted_window})"
+
+
+def build_availability_info(
+    selected: QualRequestRecord,
+    viewer_timezone: str | None = None,
+) -> str:
     availability_emoji = "🟢" if is_request_available_now(selected) else "🔴"
 
     return (
@@ -656,8 +713,46 @@ def build_availability_info(selected: QualRequestRecord) -> str:
         f"**Time Zone:** {selected.timezone or 'Not set'}\n"
         f"**Local Time:** {local_time_text(selected)}\n"
         f"**Days:** {selected.dotw or 'Not set'}\n"
-        f"**Window:** {time_label(selected.availability_start)} → {time_label(selected.availability_end)}"
+        f"**Window:** {availability_window_text(selected, viewer_timezone)}"
     )
+
+
+def build_request_ready_embed(
+    request: QualRequestRecord,
+    instructor_timezone: str | None,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=(
+            "Applicant Online: "
+            f"{request.discord_username or request.discord_id or 'Unknown User'}"
+        ),
+        description=(
+            f"<@{request.discord_id}> is online and currently within their "
+            "availability for a qualification."
+        ),
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name="Application",
+        value=(
+            f"**Older Than 13:** {yes_no(request.of_age)}\n"
+            f"**VTOL Time:** {format_hours(request.hours)} hours\n"
+            f"**Favorite Airframe:** {request.preferred_aircraft or 'Not set'}\n"
+            f"**Referral:** {request.referral or 'Not set'}"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Availability",
+        value=(
+            f"**Time Zone:** {request.timezone or 'Not set'}\n"
+            f"**Days:** {request.dotw or 'Not set'}\n"
+            f"**Window:** {availability_window_text(request, instructor_timezone)}"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text=f"Qualification request #{request.id}")
+    return embed
 
 
 def build_review_embed(
@@ -708,7 +803,10 @@ def build_review_embed(
 
     embed.add_field(
         name="Availability",
-        value=build_availability_info(selected),
+        value=build_availability_info(
+            selected,
+            timezone_for_user(str(session.owner_id)),
+        ),
         inline=False,
     )
 
@@ -760,6 +858,8 @@ class InstructorOnlyView(PrivateTimeoutView):
 
         self.add_item(PingUserButton(session))       # row 4
         self.add_item(PingAllButton(session))        # row 4
+        self.add_item(FilingCabinetButton(session))  # row 4
+        self.add_item(NotifyMeButton(session))        # row 4
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.session.owner_id:
@@ -886,7 +986,7 @@ class PingFilterSelect(discord.ui.Select):
 class BackButton(discord.ui.Button):
     def __init__(self, session: QualRequestReviewSession):
         super().__init__(
-            label="Back",
+            label="Up",
             style=discord.ButtonStyle.secondary,
             row=3,
         )
@@ -902,7 +1002,7 @@ class BackButton(discord.ui.Button):
 class NextButton(discord.ui.Button):
     def __init__(self, session: QualRequestReviewSession):
         super().__init__(
-            label="Next",
+            label="Down",
             style=discord.ButtonStyle.secondary,
             row=3,
         )
@@ -1017,6 +1117,113 @@ class PingUserButton(discord.ui.Button):
                 ),
                 interaction.message,
             ),
+        )
+
+
+class FilingCabinetButton(discord.ui.Button):
+    def __init__(self, session: QualRequestReviewSession):
+        super().__init__(
+            label="Filing Cabinet",
+            style=discord.ButtonStyle.primary,
+            row=4,
+            disabled=session.selected_request is None,
+        )
+        self.session = session
+
+    async def callback(self, interaction: discord.Interaction):
+        selected = self.session.selected_request
+
+        if selected is None or interaction.guild is None:
+            await interaction.response.send_message(
+                "No request is currently selected.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+
+        try:
+            user_id = int(selected.discord_id)
+            target_user = interaction.guild.get_member(user_id)
+            if target_user is None:
+                target_user = await interaction.guild.fetch_member(user_id)
+        except (TypeError, ValueError, discord.NotFound, discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send(
+                "That applicant could not be found in this server.",
+                ephemeral=True,
+            )
+            return
+
+        await open_filing_cabinet_for_user(interaction, target_user)
+
+
+class NotifyMeButton(discord.ui.Button):
+    def __init__(self, session: QualRequestReviewSession):
+        selected = session.selected_request
+        notification_key = (
+            (session.owner_id, selected.id)
+            if selected is not None
+            else None
+        )
+        subscribed = (
+            notification_key is not None
+            and notification_key in request_ready_notifications
+        )
+
+        super().__init__(
+            label="Cancel Notify" if subscribed else "Notify Me",
+            style=(
+                discord.ButtonStyle.danger
+                if subscribed
+                else discord.ButtonStyle.success
+            ),
+            row=4,
+            disabled=selected is None,
+        )
+        self.session = session
+
+    async def callback(self, interaction: discord.Interaction):
+        selected = self.session.selected_request
+
+        if selected is None or not selected.discord_id or interaction.guild is None:
+            await interaction.response.send_message(
+                "No request is currently selected.",
+                ephemeral=True,
+            )
+            return
+
+        notification_key = (interaction.user.id, selected.id)
+
+        if notification_key in request_ready_notifications:
+            request_ready_notifications.pop(notification_key, None)
+        elif (
+            is_request_user_online(selected, interaction.guild)
+            and is_request_available_now(selected)
+        ):
+            try:
+                await interaction.user.send(
+                    embed=build_request_ready_embed(
+                        selected,
+                        timezone_for_user(str(interaction.user.id)),
+                    )
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                await interaction.response.send_message(
+                    "I could not DM you. Enable direct messages from this server and try again.",
+                    ephemeral=True,
+                )
+                return
+        else:
+            request_ready_notifications[notification_key] = (
+                interaction.guild.id,
+                int(selected.discord_id),
+            )
+
+        view = InstructorOnlyView(self.session)
+        await interaction.response.edit_message(
+            content=None,
+            embed=build_review_embed(self.session, interaction.guild),
+            view=bind_private_view(view, interaction.message),
         )
 
 
@@ -1362,7 +1569,10 @@ def build_action_embed(
 
     embed.add_field(
         name="Availability",
-        value=build_availability_info(selected),
+        value=build_availability_info(
+            selected,
+            timezone_for_user(str(session.owner_id)),
+        ),
         inline=False,
     )
 
@@ -1605,6 +1815,69 @@ class ActionMIAConfirmButton(discord.ui.Button):
 class QualRequestCommands(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.request_notification_watcher.start()
+
+    def cog_unload(self):
+        self.request_notification_watcher.cancel()
+
+    @tasks.loop(seconds=60)
+    async def request_notification_watcher(self):
+        if not request_ready_notifications:
+            return
+
+        pending_requests = {
+            request.id: request
+            for request in get_pending_qual_requests("oldest")
+        }
+
+        for notification_key, (guild_id, applicant_id) in list(
+            request_ready_notifications.items()
+        ):
+            instructor_id, request_id = notification_key
+            request = pending_requests.get(request_id)
+
+            # Completed, MIA, and denied requests no longer need a reminder.
+            if request is None or str(request.discord_id) != str(applicant_id):
+                request_ready_notifications.pop(notification_key, None)
+                continue
+
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+
+            if not (
+                is_request_user_online(request, guild)
+                and is_request_available_now(request)
+            ):
+                continue
+
+            instructor = self.bot.get_user(instructor_id)
+            if instructor is None:
+                try:
+                    instructor = await self.bot.fetch_user(instructor_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+
+            try:
+                await instructor.send(
+                    embed=build_request_ready_embed(
+                        request,
+                        timezone_for_user(str(instructor_id)),
+                    )
+                )
+            except discord.Forbidden:
+                # Avoid retrying forever when the instructor has DMs disabled.
+                request_ready_notifications.pop(notification_key, None)
+                continue
+            except discord.HTTPException:
+                # A temporary Discord error can be retried on the next check.
+                continue
+
+            request_ready_notifications.pop(notification_key, None)
+
+    @request_notification_watcher.before_loop
+    async def before_request_notification_watcher(self):
+        await self.bot.wait_until_ready()
 
     
     @app_commands.command(

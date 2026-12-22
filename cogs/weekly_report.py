@@ -4,24 +4,17 @@ import asyncio
 from datetime import datetime
 
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 
 from services.permission_service import (
     member_can_receive_weekly_report,
-    require_admin_command,
 )
 from services.weekly_report_service import (
     configured_report_day,
     configured_timezone,
     current_boundary_key,
-    ensure_cached_report,
-    format_report_message,
     generate_and_cache_weekly_report,
-    load_cached_snapshot,
-    load_cached_previous_snapshot,
     load_report_state,
-    report_assets,
     save_report_state,
     send_weekly_report_dm,
     weekly_report_subscribers,
@@ -38,8 +31,8 @@ class WeeklyReportCog(commands.Cog):
         self.report_scheduler.cancel()
 
     async def cog_load(self):
-        # Generate the cached report/images at boot so /server report and a newly
-        # enabled subscriber always have something ready to send.
+        # Generate cached reports/images at boot so newly enabled subscribers
+        # always have something ready to send.
         try:
             await asyncio.to_thread(generate_and_cache_weekly_report)
             self._last_generated_local_date = datetime.now(configured_timezone()).date().isoformat()
@@ -157,53 +150,6 @@ class WeeklyReportCog(commands.Cog):
     async def before_report_scheduler(self):
         await self.bot.wait_until_ready()
 
-    @app_commands.command(
-        name="server-report",
-        description="Post the current cached CAW 8 Weekly Server Report.",
-    )
-    @app_commands.guild_only()
-    async def server_report(self, interaction: discord.Interaction):
-        if not await require_admin_command(interaction):
-            return
-
-        await interaction.response.defer(ephemeral=False, thinking=True)
-
-        try:
-            snapshot, assets = await asyncio.to_thread(ensure_cached_report)
-            files: list[discord.File] = []
-            if assets.server_activity_path.exists():
-                files.append(
-                    discord.File(
-                        assets.server_activity_path,
-                        filename="server_activity.png",
-                    )
-                )
-            if assets.operation_trends_path.exists():
-                files.append(
-                    discord.File(
-                        assets.operation_trends_path,
-                        filename="operation_trends.png",
-                    )
-                )
-            if assets.qualification_activity_path.exists():
-                files.append(
-                    discord.File(
-                        assets.qualification_activity_path,
-                        filename="qualification_activity.png",
-                    )
-                )
-
-            previous_snapshot = await asyncio.to_thread(load_cached_previous_snapshot)
-            await interaction.followup.send(
-                content=format_report_message(snapshot, previous_snapshot),
-                files=files,
-            )
-        except Exception as error:
-            await interaction.followup.send(
-                "Could not load the Weekly Server Report: "
-                f"`{type(error).__name__}: {error}`",
-                ephemeral=True,
-            )
 
 
 async def setup(bot: commands.Bot):

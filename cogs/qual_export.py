@@ -11,6 +11,7 @@ from config import INSTRUCTOR_ROLE
 from services.admin_log_service import log_admin_action
 from services.permission_service import (
     member_is_admin,
+    member_is_instructor,
     require_instructor_command,
 )
 from services.qual_export_service import (
@@ -51,7 +52,7 @@ EXPORT_LOG_ACTIONS = {
 def has_instructor_role(member: discord.Member) -> bool:
     if member_is_admin(member):
         return True
-    return any(role.id == INSTRUCTOR_ROLE for role in member.roles)
+    return member_is_instructor(member)
 
 
 def fax_embed(selected_type: str, *, status: str | None = None) -> discord.Embed:

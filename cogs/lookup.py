@@ -13,6 +13,7 @@ from services.lookup_service import (
     build_lookup_export,
     build_lookup_summary,
     award_count_items,
+    asvab_field,
 )
 from services.permission_service import (
     require_mission_qualified_command,
@@ -88,7 +89,8 @@ def summary_embed(summary: LookupSummary) -> discord.Embed:
             ("Bolterless Ops", str(summary.bolterless_total)),
             ("Bolterless Streak", str(summary.bolterless_current_streak)),
             ("Career GPA", gpa),
-            ("Flight lead rating", summary.flight_lead_rating_text),
+            *([("Flight lead rating", summary.flight_lead_rating_text)]
+              if summary.has_written_flight_lead_reviews else []),
         ]),
         inline=False,
     )
@@ -114,6 +116,8 @@ def summary_embed(summary: LookupSummary) -> discord.Embed:
         value=recent_awards_text(summary),
         inline=False,
     )
+    asvab_title, asvab_text = asvab_field(summary, bold_categories=True)
+    embed.add_field(name=asvab_title, value=asvab_text, inline=False)
     embed.set_footer(
         text=(
             f"Highest qualified rank: {summary.highest_qualified_rank} | "
@@ -128,6 +132,26 @@ class LookupCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.lookup_menu = app_commands.ContextMenu(
+            name="Lookup",
+            callback=self.lookup_context_menu,
+        )
+        self.lookup_menu.error(self.cog_app_command_error)
+
+    async def cog_load(self):
+        self.bot.tree.add_command(self.lookup_menu)
+
+    async def cog_unload(self):
+        self.bot.tree.remove_command(self.lookup_menu.name, type=self.lookup_menu.type)
+
+    @app_commands.guild_only()
+    async def lookup_context_menu(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+    ):
+        # Reuse the slash command's permissions, export, and private response.
+        await self.lookup.callback(self, interaction, user, "hidden")
 
     @app_commands.command(
         name="lookup",

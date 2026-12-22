@@ -16,6 +16,7 @@ import discord
 from database import get_connection
 from services.display_name_service import prune_display_name
 from services.wire_gpa_service import bolter_score, wire_score_map
+from services.op_replay_service import existing_replay
 
 
 try:
@@ -822,11 +823,17 @@ def render_attendance_embed(board: SituationBoard) -> discord.Embed:
 
     gpa = operation_gpa(board.event.event_id)
     gpa_text = f"{gpa:.2f}" if gpa is not None else "—"
+    try:
+        replay_status = "Uploaded" if existing_replay(board.event.event_id) is not None else "Missing"
+    except ValueError:
+        # Multiple matching replay folders still mean a replay has been uploaded.
+        replay_status = "Uploaded"
 
     description_lines = [
         f"<t:{board.event.scheduled_at}:F>",
         f"<t:{board.event.scheduled_at}:R>",
-        f"State: **{board.event.status}**",
+        f"Status: **{board.event.status}**",
+        f"Replay: **{replay_status}**",
         f"Operation GPA: **{gpa_text}**",
         f"```ansi\n{chr(10).join(lines)[:3600]}\n```",
     ]
@@ -834,6 +841,7 @@ def render_attendance_embed(board: SituationBoard) -> discord.Embed:
     return discord.Embed(
         title=f"#{board.event.event_id} {board.event.op_name} - Attendance",
         description="\n".join(description_lines),
+        color=discord.Color.green() if board.event.status == "Complete" else discord.Color.yellow(),
     )
 
 

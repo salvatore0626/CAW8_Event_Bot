@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from database import get_connection
@@ -57,6 +57,10 @@ class PaperworkDraft:
 
     passed: bool | None = None
     verdict_remarks: str | None = None
+
+    # Editing context stays with the draft across every paperwork page.
+    edit_record_id: int | None = None
+    edit_original: dict[str, Any] | None = field(default=None, repr=False)
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -544,3 +548,122 @@ def mark_request_completed_if_passed(
                 """,
                 (ts, applicant_discord_id),
             )
+
+
+def mark_request_mia_if_failed(
+    applicant_discord_id: str,
+    request_qual_id: int | None,
+) -> None:
+    ts = now_ts()
+
+    with get_connection() as conn:
+        if request_qual_id is not None:
+            conn.execute(
+                """
+                UPDATE request_qual
+                SET status = 'mia',
+                    updated_at = ?
+                WHERE id = ?
+                  AND discord_id = ?
+                  AND status = 'pending'
+                """,
+                (ts, request_qual_id, applicant_discord_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE request_qual
+                SET status = 'mia',
+                    updated_at = ?
+                WHERE id = (
+                    SELECT id
+                    FROM request_qual
+                    WHERE discord_id = ?
+                      AND status = 'pending'
+                    ORDER BY updated_at DESC, created_at DESC, id DESC
+                    LIMIT 1
+                )
+                """,
+                (ts, applicant_discord_id),
+            )
+
+
+QUAL_EDIT_SKILLS = ("ag", "aa", "formation", "tank", "case1", "carrier")
+
+
+def load_qual_edit_draft(record_id: int, instructor_id: int) -> PaperworkDraft:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM qual_log WHERE id = ?", (record_id,)).fetchone()
+    if row is None:
+        raise ValueError("This qualification record no longer exists.")
+    original = dict(row)
+    if str(original.get("instructor_discord_id")) != str(instructor_id):
+        raise ValueError("Only the instructor who performed this qualification can edit it.")
+    if not original.get("applicant_discord_id"):
+        raise ValueError("This record no longer has an applicant linked to it.")
+    draft = PaperworkDraft(
+        applicant_discord_id=str(original["applicant_discord_id"]),
+        applicant_username=original.get("applicant_username") or "",
+        instructor_discord_id=str(instructor_id),
+        instructor_username=original.get("instructor_username") or "",
+        request_qual_id=original.get("request_qual_id"),
+        passed=bool_or_none(original.get("pass")),
+        verdict_remarks=original.get("remarks"),
+        vibe_rating=original.get("vibe_rating", original.get("vibes_rating")),
+        vibe_remarks=original.get("vibe_remarks", original.get("vibes_remarks")),
+        edit_record_id=record_id, edit_original=original,
+    )
+    for skill in QUAL_EDIT_SKILLS:
+        setattr(draft, skill + "_rating", original.get(skill + "_rating") or 0)
+        setattr(draft, skill + "_remarks", original.get(skill + "_remarks"))
+    return draft
+
+
+def check_qual_edit(draft: PaperworkDraft, instructor_id: int, conn) -> dict:
+    row = conn.execute("SELECT * FROM qual_log WHERE id = ?", (draft.edit_record_id,)).fetchone()
+    if row is None:
+        raise ValueError("This qualification record no longer exists.")
+    current = dict(row)
+    if str(current.get("instructor_discord_id")) != str(instructor_id):
+        raise ValueError("Only the original instructor can edit this qualification.")
+    if current != draft.edit_original:
+        raise ValueError("This record changed while you were editing. Reopen it from Filing Cabinet.")
+    return current
+
+
+def update_qual_log_record(draft: PaperworkDraft, instructor_id: int, role_status: str) -> bool:
+    """Update one attempt and its audit entry atomically; retain its identity/date."""
+    import json
+    from services.admin_log_service import ensure_admin_log_table
+    errors = draft.validate()
+    if errors:
+        raise ValueError("; ".join(errors))
+    with get_connection() as conn:
+        ensure_admin_log_table(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        before = check_qual_edit(draft, instructor_id, conn)
+        values = {}
+        for skill in QUAL_EDIT_SKILLS:
+            values[skill + "_rating"] = db_rating(getattr(draft, skill + "_rating"))
+            values[skill + "_remarks"] = clean_optional_text(getattr(draft, skill + "_remarks"))
+        for name, value in {
+            "vibe_rating": draft.vibe_rating, "vibes_rating": draft.vibe_rating,
+            "vibe_remarks": clean_optional_text(draft.vibe_remarks),
+            "vibes_remarks": clean_optional_text(draft.vibe_remarks),
+            "pass": int(draft.passed), "remarks": clean_optional_text(draft.verdict_remarks),
+        }.items():
+            if name in before:
+                values[name] = value
+        if all(before.get(key) == value for key, value in values.items()):
+            return False
+        values["updated_at"] = now_ts()
+        conn.execute("UPDATE qual_log SET " + ", ".join(f'"{k}" = ?' for k in values)
+                     + " WHERE id = ?", (*values.values(), draft.edit_record_id))
+        after = dict(conn.execute("SELECT * FROM qual_log WHERE id = ?", (draft.edit_record_id,)).fetchone())
+        conn.execute("""INSERT INTO admin_log
+            (action, user_discord_id, performed_by_id, before_json, after_json, reason, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("qual_record_edit", before["applicant_discord_id"], str(instructor_id),
+             json.dumps(before), json.dumps(after), role_status, now_ts()))
+    draft.edit_original = after
+    return True

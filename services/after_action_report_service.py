@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from database import get_connection
 from services.wire_gpa_service import bolter_score, wire_score
+from services.display_name_service import prune_display_name
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ def attendance_from_row(row: Any) -> AfterActionAttendance:
     return AfterActionAttendance(
         entry_id=int(row["entry_id"]),
         slot=clean_text(row["slot"]),
-        name=(
+        name=prune_display_name(
             clean_text(row["display_name"])
             or clean_text(row["discord_username"])
             or clean_text(row["user_name"])
@@ -121,7 +122,7 @@ def award_from_row(row: Any) -> AfterActionAward:
     return AfterActionAward(
         award_id=int(row["award_id"]),
         award_type=clean_text(row["award_type"]) or "AWARD",
-        name=(
+        name=prune_display_name(
             clean_text(row["display_name"])
             or clean_text(row["discord_username"])
             or clean_text(row["discord_id"])

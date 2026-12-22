@@ -171,6 +171,35 @@ def recent_completed_lifecycle_ops(limit: int = 3) -> list[LifecycleOp]:
     return [row_to_lifecycle_op(row) for row in rows]
 
 
+def get_next_pending_lifecycle_op() -> LifecycleOp | None:
+    """Return the earliest operation still waiting to be opened."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                op_events.event_id,
+                op_events.op_template_id,
+                op_templates.name AS op_name,
+                op_templates.type AS op_type,
+                op_events.scheduled_at,
+                op_events.status,
+                op_events.reservation_slots,
+                op_events.server_event_id
+            FROM op_events
+            JOIN op_templates
+                ON op_templates.id = op_events.op_template_id
+            WHERE op_events.status IN ('Scheduled', 'Briefing')
+            ORDER BY op_events.scheduled_at ASC, op_events.event_id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    return row_to_lifecycle_op(row)
+
+
 def option_label(op: LifecycleOp, timezone_name: str) -> str:
     return f"#{op.event_id} {format_timestamp_short(op.scheduled_at, timezone_name)} {op.op_name}"[:100]
 

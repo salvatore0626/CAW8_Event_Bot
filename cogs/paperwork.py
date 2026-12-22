@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -8,6 +10,7 @@ from config import INSTRUCTOR_ROLE, MIN_VTOL_HOURS
 from services.permission_service import (
     require_instructor_command,
     member_is_admin,
+    member_is_instructor,
 )
 
 try:
@@ -22,11 +25,18 @@ from services.paperwork_service import (
     apply_previous_green_defaults,
     clean_optional_text,
     create_qual_log_record,
+    load_qual_edit_draft,
+    check_qual_edit,
+    update_qual_log_record,
     get_pending_qual_applicant,
     get_previous_qual_attempts_for_user,
     mark_request_completed_if_passed,
+    mark_request_mia_if_failed,
     search_pending_qual_applicants,
 )
+
+
+qual_edit_locks: dict[int, asyncio.Lock] = {}
 
 
 active_paperwork_drafts: dict[tuple[int, int], PaperworkDraft] = {}
@@ -69,7 +79,7 @@ RATING_LABELS = {
 def has_instructor_role(member: discord.Member) -> bool:
     if member_is_admin(member):
         return True
-    return any(role.id == INSTRUCTOR_ROLE for role in member.roles)
+    return member_is_instructor(member)
 
 
 def draft_key(instructor_id: int, applicant_id: int) -> tuple[int, int]:
@@ -254,6 +264,8 @@ def get_attempts_for_draft(
     owner_id: int,
     draft: PaperworkDraft,
 ) -> list[PreviousQualAttempt]:
+    if draft.edit_record_id is not None:
+        return []
     return active_previous_attempts.get(
         draft_key(owner_id, int(draft.applicant_discord_id)),
         [],
@@ -400,6 +412,9 @@ def build_page_embed(draft: PaperworkDraft, page: int, previous_attempts: list[P
             inline=False,
         )
 
+    if draft.edit_record_id is not None:
+        embed.title = f"Edit Qual Record #{draft.edit_record_id} — {embed.title}"
+
     embed.set_footer(text="0=N/A, 1=Red, 2=Orange, 3=Yellow, 4=Green. N/A saves as NULL in qual_log.")
 
     return embed
@@ -485,7 +500,10 @@ class PaperworkView(discord.ui.View):
         elif page == 5:
             self.add_item(BackButton(row=0))
             self.add_item(CancelButton(row=0))
-            self.add_item(SubmitButton(row=0))
+            submit = SubmitButton(row=0)
+            if draft.edit_record_id is not None:
+                submit.label = "Save changes"
+            self.add_item(submit)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -790,8 +808,9 @@ class CancelButton(discord.ui.Button):
             int(self.view.draft.applicant_discord_id),
         )
 
-        active_paperwork_drafts.pop(key, None)
-        active_previous_attempts.pop(key, None)
+        if self.view.draft.edit_record_id is None:
+            active_paperwork_drafts.pop(key, None)
+            active_previous_attempts.pop(key, None)
 
         await interaction.response.edit_message(
             content="Qualification paperwork cancelled.",
@@ -850,10 +869,16 @@ class SubmitButton(discord.ui.Button):
             )
             return
 
+        await interaction.response.defer()
+
+        if self.view.draft.edit_record_id is not None:
+            await submit_qual_record_edit(interaction, self.view.draft)
+            return
+
         try:
             record_id = create_qual_log_record(self.view.draft)
         except Exception as error:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"Failed to save paperwork: `{error}`",
                 ephemeral=True,
             )
@@ -871,14 +896,23 @@ class SubmitButton(discord.ui.Button):
                 applicant_discord_id=self.view.draft.applicant_discord_id,
                 request_qual_id=self.view.draft.request_qual_id,
             )
+        else:
+            mark_request_mia_if_failed(
+                applicant_discord_id=self.view.draft.applicant_discord_id,
+                request_qual_id=self.view.draft.request_qual_id,
+            )
+            role_status = (
+                "Applicant did not pass. Their qualification request was moved to MIA."
+            )
 
         key = draft_key(
             self.view.owner_id,
             int(self.view.draft.applicant_discord_id),
         )
 
-        active_paperwork_drafts.pop(key, None)
-        active_previous_attempts.pop(key, None)
+        if self.view.draft.edit_record_id is None:
+            active_paperwork_drafts.pop(key, None)
+            active_previous_attempts.pop(key, None)
 
         embed = discord.Embed(
             title="Qualification Paperwork Saved",
@@ -889,7 +923,7 @@ class SubmitButton(discord.ui.Button):
             ),
         )
 
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             embed=embed,
             view=None,
         )
@@ -1156,3 +1190,56 @@ class PaperworkCommands(commands.Cog):
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(PaperworkCommands(bot))
+
+
+async def submit_qual_record_edit(interaction: discord.Interaction, draft: PaperworkDraft):
+    lock = qual_edit_locks.setdefault(draft.edit_record_id, asyncio.Lock())
+    async with lock:
+        await _submit_qual_record_edit(interaction, draft)
+
+
+async def _submit_qual_record_edit(interaction: discord.Interaction, draft: PaperworkDraft):
+    from database import get_connection
+    member = role = None
+    role_changed = False
+    previous_pass = bool(draft.edit_original.get("pass"))
+    transition = previous_pass != draft.passed
+    role_status = "Mission-qualified role unchanged."
+    try:
+        with get_connection() as conn:
+            check_qual_edit(draft, interaction.user.id, conn)
+        if transition:
+            if interaction.guild is None or not MISSION_QUALIFIED_ROLE:
+                raise ValueError("Mission-qualified role is not configured; the record was not saved.")
+            role = interaction.guild.get_role(int(MISSION_QUALIFIED_ROLE))
+            if role is None:
+                raise ValueError("Mission-qualified role was not found; the record was not saved.")
+            try:
+                member = interaction.guild.get_member(int(draft.applicant_discord_id))
+                if member is None:
+                    member = await interaction.guild.fetch_member(int(draft.applicant_discord_id))
+            except discord.NotFound:
+                # Departed applicants have no server roles to change.
+                role_status = "Applicant is no longer in the server; no role to change."
+            if member is not None:
+                has_role = any(r.id == role.id for r in member.roles)
+                if has_role != draft.passed:
+                    method = member.add_roles if draft.passed else member.remove_roles
+                    await method(role, reason=f"Qualification record #{draft.edit_record_id} corrected.")
+                    role_changed = True
+                role_status = "Mission-qualified role " + ("assigned." if draft.passed else "removed.")
+        changed = update_qual_log_record(draft, interaction.user.id, role_status)
+    except Exception as error:
+        # Undo a role change if the record cannot be saved (e.g. concurrent edit).
+        recovery = ""
+        if role_changed and member is not None:
+            try:
+                method = member.add_roles if previous_pass else member.remove_roles
+                await method(role, reason="Qualification edit did not save; restoring original role.")
+            except Exception:
+                recovery = " Role restoration also failed; an administrator must check the applicant's role."
+        await interaction.followup.send(f"Could not save qualification edit: {error}.{recovery}", ephemeral=True)
+        return
+    await interaction.edit_original_response(
+        embed=discord.Embed(title="Qualification Record Updated" if changed else "No Changes",
+            description=f"Record ID: `{draft.edit_record_id}`\n{role_status}"), view=None)

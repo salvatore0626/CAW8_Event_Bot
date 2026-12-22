@@ -62,7 +62,6 @@ from services.op_template_service import (
     load_edit_draft,
     search_op_template_choices,
     normalize_flight_name,
-    normalize_op_name,
     player_slot_values_for_flight,
     resize_flights,
     save_edit_draft,
@@ -158,6 +157,10 @@ class OpTemplateDraft:
         if not self.is_op_info_complete():
             errors.append("Operation info is incomplete.")
 
+        name_error = validate_op_template_name(self.name)
+        if name_error:
+            errors.append(name_error)
+
         if not self.flights:
             errors.append("No flights have been created yet.")
 
@@ -182,6 +185,29 @@ class OpTemplateDraft:
 
 
 active_op_wizards: dict[int, OpTemplateDraft] = {}
+
+
+OP_NAME_PREFIX_PATTERN = re.compile(r"\b(?:OP|OPERATION)\b", re.IGNORECASE)
+
+
+class InvalidOpTemplateNameError(ValueError):
+    """Raised when an operation template name violates naming rules."""
+
+
+class DuplicateOpTemplateNameError(ValueError):
+    """Raised when a new template reuses an existing operation name."""
+
+
+def validate_op_template_name(value: str | None) -> str | None:
+    name = normalize_op_name(value or "")
+
+    if not name:
+        return "Operation name is required."
+
+    if OP_NAME_PREFIX_PATTERN.search(name):
+        return 'Do not include "OP" or "OPERATION" in the name; the bot adds it automatically.'
+
+    return None
 
 
 def normalize_aircraft_name(value: str | None) -> str:
@@ -398,9 +424,29 @@ def ensure_op_template_extra_columns(conn) -> None:
 def create_op_template_in_db(draft: OpTemplateDraft) -> int:
     """Persist an op template and its flight templates using the current SQLite schema."""
     ts = int(time.time())
+    template_name = normalize_op_name(draft.name or "")
+    name_error = validate_op_template_name(template_name)
+
+    if name_error:
+        raise InvalidOpTemplateNameError(name_error)
 
     with get_connection() as conn:
         ensure_op_template_extra_columns(conn)
+
+        duplicate = conn.execute(
+            """
+            SELECT id
+            FROM op_templates
+            WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))
+            LIMIT 1
+            """,
+            (template_name,),
+        ).fetchone()
+
+        if duplicate is not None:
+            raise DuplicateOpTemplateNameError(
+                f'An op template named "{template_name}" already exists.'
+            )
 
         cursor = conn.execute(
             """
@@ -418,7 +464,7 @@ def create_op_template_in_db(draft: OpTemplateDraft) -> int:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                (draft.name or "").strip().upper(),
+                template_name,
                 draft.description,
                 draft.op_type or "Normal",
                 int(draft.total_players or 0),
@@ -774,7 +820,7 @@ class OpInfoModal(discord.ui.Modal, title="Operation Info"):
 
         self.name_input = discord.ui.TextInput(
             label="Operation Name",
-            placeholder="Example: Operation Hammerfall",
+            placeholder="Example: HAMMERFALL",
             default=draft.name or "",
             max_length=100,
             required=True,
@@ -797,24 +843,40 @@ class OpInfoModal(discord.ui.Modal, title="Operation Info"):
             required=False,
         )
 
-        self.creator_input = discord.ui.TextInput(
-            label="Creator Discord ID",
-            placeholder="Optional. Blank uses your Discord ID.",
-            default=draft.creator or str(draft.created_by),
-            max_length=30,
+        creator_id = str(draft.creator or draft.created_by)
+        creator_defaults = [discord.Object(id=int(creator_id))] if creator_id.isdigit() else []
+        self.creator_select = discord.ui.UserSelect(
+            placeholder="Search for the operation creator",
+            default_values=creator_defaults,
+            min_values=0,
+            max_values=1,
             required=False,
         )
 
         self.add_item(self.name_input)
         self.add_item(self.description_input)
         self.add_item(self.briefing_input)
-        self.add_item(self.creator_input)
+        self.add_item(discord.ui.Label(
+            text="Creator",
+            description="Select the creator. Leave blank to use your account.",
+            component=self.creator_select,
+        ))
 
     async def on_submit(self, interaction: discord.Interaction):
-        self.draft.name = str(self.name_input.value).strip()
+        normalized_name = normalize_op_name(str(self.name_input.value))
+        name_error = validate_op_template_name(normalized_name)
+
+        if name_error:
+            await interaction.response.send_message(name_error, ephemeral=True)
+            return
+
+        self.draft.name = normalized_name
         self.draft.description = str(self.description_input.value).strip()
         self.draft.briefing = str(self.briefing_input.value).strip() or None
-        self.draft.creator = str(self.creator_input.value).strip() or str(self.draft.created_by)
+        self.draft.creator = (
+            str(self.creator_select.values[0].id)
+            if self.creator_select.values else str(self.draft.created_by)
+        )
 
         await interaction.response.edit_message(
             embed=build_op_info_embed(self.draft),
@@ -1382,10 +1444,24 @@ class ConfirmTemplateButton(discord.ui.Button):
             )
             return
 
+        await interaction.response.defer()
+
         try:
             op_template_id = create_op_template_in_db(self.draft)
+        except InvalidOpTemplateNameError as error:
+            await interaction.followup.send(
+                str(error),
+                ephemeral=True,
+            )
+            return
+        except DuplicateOpTemplateNameError as error:
+            await interaction.followup.send(
+                str(error),
+                ephemeral=True,
+            )
+            return
         except Exception as error:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"Failed to save template: `{error}`",
                 ephemeral=True,
             )
@@ -1402,7 +1478,7 @@ class ConfirmTemplateButton(discord.ui.Button):
             ),
         )
 
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             embed=embed,
             view=None,
         )
@@ -1832,35 +1908,21 @@ class TemplateListView(discord.ui.View):
 
         self.add_item(TemplateSortSelect(state, row=0))
 
-        self.add_item(
-            TemplateRemarksButton(
-                disabled=selected is None or selected.remarks_count <= 0,
-                row=1,
-            )
-        )
-        self.add_item(TemplateEditButton(disabled=count <= 0, row=1))
-        self.add_item(TemplateCreateButton(row=1))
+        self.add_item(TemplatePrevButton(disabled=count <= 1, row=1))
+        self.add_item(TemplatePageUpButton(
+            disabled=count <= 0 or state.selected_index <= 0, row=1,
+        ))
+        self.add_item(TemplateCancelButton(row=1))
+        self.add_item(TemplatePageDownButton(
+            disabled=count <= 0 or state.selected_index >= count - 1, row=1,
+        ))
+        self.add_item(TemplateNextButton(disabled=count <= 1, row=1))
 
-        self.add_item(TemplatePrevButton(disabled=count <= 0, row=2))
-        self.add_item(
-            TemplatePageDownButton(
-                disabled=count <= 0 or state.selected_index >= count - 1,
-                row=2,
-            )
-        )
-        self.add_item(TemplateCancelButton(row=2))
-        self.add_item(
-            TemplatePageUpButton(
-                disabled=count <= 0 or state.selected_index <= 0,
-                row=2,
-            )
-        )
-        self.add_item(
-            TemplateNextButton(
-                disabled=count <= 0 or state.selected_index >= count - 1,
-                row=2,
-            )
-        )
+        self.add_item(TemplateRemarksButton(
+            disabled=selected is None or selected.remarks_count <= 0, row=2,
+        ))
+        self.add_item(TemplateEditButton(disabled=count <= 0, row=2))
+        self.add_item(TemplateCreateButton(row=2))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.state.owner_id:
@@ -1881,7 +1943,7 @@ class TemplateListView(discord.ui.View):
 
 class TemplatePrevButton(discord.ui.Button):
     def __init__(self, disabled: bool, row: int):
-        super().__init__(label="Prev", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
+        super().__init__(label="Up", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, TemplateListView)
@@ -1936,15 +1998,16 @@ class TemplatePageUpButton(discord.ui.Button):
 
 class TemplateNextButton(discord.ui.Button):
     def __init__(self, disabled: bool, row: int):
-        super().__init__(label="Next", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
+        super().__init__(label="Down", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, TemplateListView)
         count = len(sorted_template_rows(self.view.state))
-        self.view.state.selected_index = min(
-            max(0, count - 1),
-            self.view.state.selected_index + 1,
-        )
+        if count <= 0:
+            await interaction.response.defer()
+            return
+
+        self.view.state.selected_index = (self.view.state.selected_index + 1) % count
         await self.view.refresh(interaction)
 
 
@@ -2018,14 +2081,14 @@ class TemplateRemarksView(discord.ui.View):
 
         self.add_item(
             TemplateRemarkPrevButton(
-                disabled=state.page_index <= 0,
+                disabled=page_count <= 1,
                 row=0,
             )
         )
         self.add_item(TemplateRemarksBackButton(row=0))
         self.add_item(
             TemplateRemarkNextButton(
-                disabled=state.page_index >= page_count - 1,
+                disabled=page_count <= 1,
                 row=0,
             )
         )
@@ -2049,7 +2112,7 @@ class TemplateRemarksView(discord.ui.View):
 class TemplateRemarkPrevButton(discord.ui.Button):
     def __init__(self, disabled: bool, row: int):
         super().__init__(
-            label="Prev",
+            label="Up",
             style=discord.ButtonStyle.secondary,
             disabled=disabled,
             row=row,
@@ -2057,7 +2120,10 @@ class TemplateRemarkPrevButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, TemplateRemarksView)
-        self.view.state.page_index = max(0, self.view.state.page_index - 1)
+        remarks = list_template_remarks(self.view.state.template_name)
+        per_page = remarks_per_page()
+        page_count = max(1, (len(remarks) + per_page - 1) // per_page)
+        self.view.state.page_index = (self.view.state.page_index - 1) % page_count
         await self.view.refresh(interaction)
 
 
@@ -2082,7 +2148,7 @@ class TemplateRemarksBackButton(discord.ui.Button):
 class TemplateRemarkNextButton(discord.ui.Button):
     def __init__(self, disabled: bool, row: int):
         super().__init__(
-            label="Next",
+            label="Down",
             style=discord.ButtonStyle.secondary,
             disabled=disabled,
             row=row,
@@ -2090,7 +2156,10 @@ class TemplateRemarkNextButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, TemplateRemarksView)
-        self.view.state.page_index += 1
+        remarks = list_template_remarks(self.view.state.template_name)
+        per_page = remarks_per_page()
+        page_count = max(1, (len(remarks) + per_page - 1) // per_page)
+        self.view.state.page_index = (self.view.state.page_index + 1) % page_count
         await self.view.refresh(interaction)
 
 
@@ -2302,6 +2371,7 @@ class TemplateEditOpInfoView(BaseTemplateEditView):
         self.add_item(MaxPlayersEditSelect(state, row=2))
         self.add_item(FlightCountEditSelect(state, row=3))
         self.add_item(EditCancelButton(state, row=4))
+        self.add_item(EditSaveButton(state, row=4))
         self.add_item(EditOpInfoNextButton(row=4))
 
 
@@ -2314,6 +2384,7 @@ class TemplateEditFlightView(BaseTemplateEditView):
         self.add_item(PlayerSlotsEditSelect(state, row=3))
         self.add_item(EditFlightBackButton(row=4))
         self.add_item(EditCancelButton(state, row=4))
+        self.add_item(EditSaveButton(state, row=4))
         self.add_item(EditFlightNextButton(state, row=4))
 
 
@@ -2327,11 +2398,9 @@ class TemplateEditReviewView(BaseTemplateEditView):
 
 class EditCancelButton(discord.ui.Button):
     def __init__(self, state: TemplateEditState, row: int):
-        has_changes = state.has_changes()
-
         super().__init__(
-            label="Cancel" if has_changes else "Exit",
-            style=discord.ButtonStyle.danger if has_changes else discord.ButtonStyle.secondary,
+            label="Exit",
+            style=discord.ButtonStyle.danger,
             row=row,
         )
 
@@ -2352,7 +2421,7 @@ class EditCancelButton(discord.ui.Button):
 
 class EditOpInfoNextButton(discord.ui.Button):
     def __init__(self, row: int):
-        super().__init__(label="Next", style=discord.ButtonStyle.success, row=row)
+        super().__init__(label="Next", style=discord.ButtonStyle.primary, row=row)
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, TemplateEditOpInfoView)
@@ -2388,23 +2457,26 @@ class EditOpInfoNextButton(discord.ui.Button):
 
 class EditFlightBackButton(discord.ui.Button):
     def __init__(self, row: int):
-        super().__init__(label="Back to Op Info", style=discord.ButtonStyle.secondary, row=row)
+        super().__init__(label="Back", style=discord.ButtonStyle.secondary, row=row)
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, TemplateEditFlightView)
-
-        await interaction.response.edit_message(
-            embed=build_edit_op_info_embed(self.view.state),
-            view=TemplateEditOpInfoView(self.view.state),
-        )
+        state = self.view.state
+        if state.draft.selected_flight_index > 0:
+            state.draft.selected_flight_index -= 1
+            embed = build_edit_flight_embed(state)
+            view = TemplateEditFlightView(state)
+        else:
+            embed = build_edit_op_info_embed(state)
+            view = TemplateEditOpInfoView(state)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 class EditFlightNextButton(discord.ui.Button):
     def __init__(self, state: TemplateEditState, row: int):
-        is_last = state.draft.selected_flight_index >= len(state.draft.flights) - 1
         super().__init__(
-            label="Review OP" if is_last else "Next Flight",
-            style=discord.ButtonStyle.success,
+            label="Next",
+            style=discord.ButtonStyle.primary,
             row=row,
         )
 
@@ -2429,32 +2501,34 @@ class EditFlightNextButton(discord.ui.Button):
 
 class EditReviewBackButton(discord.ui.Button):
     def __init__(self, row: int):
-        super().__init__(label="Back to Flight", style=discord.ButtonStyle.secondary, row=row)
+        super().__init__(label="Back", style=discord.ButtonStyle.secondary, row=row)
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, TemplateEditReviewView)
 
-        if self.view.state.draft.flights:
-            self.view.state.draft.selected_flight_index = max(0, len(self.view.state.draft.flights) - 1)
-
-        await interaction.response.edit_message(
-            embed=build_edit_flight_embed(self.view.state),
-            view=TemplateEditFlightView(self.view.state),
-        )
+        state = self.view.state
+        if state.draft.flights:
+            state.draft.selected_flight_index = len(state.draft.flights) - 1
+            embed = build_edit_flight_embed(state)
+            view = TemplateEditFlightView(state)
+        else:
+            embed = build_edit_op_info_embed(state)
+            view = TemplateEditOpInfoView(state)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 class EditSaveButton(discord.ui.Button):
     def __init__(self, state: TemplateEditState, row: int):
         errors = validate_edit_draft(state.draft) if state.draft.full_edit_allowed else []
         super().__init__(
-            label="Save",
+            label="Save and Exit",
             style=discord.ButtonStyle.success,
             disabled=bool(errors),
             row=row,
         )
 
     async def callback(self, interaction: discord.Interaction):
-        assert isinstance(self.view, TemplateEditReviewView)
+        assert isinstance(self.view, BaseTemplateEditView)
 
         try:
             save_edit_draft(self.view.state.draft)
@@ -2500,10 +2574,14 @@ class OpInfoEditModal(discord.ui.Modal):
             max_length=500,
             required=False,
         )
-        self.creator_input = discord.ui.TextInput(
-            label="Creator Discord ID",
-            default=draft.creator or "",
-            max_length=30,
+        creator_defaults = []
+        if draft.creator and str(draft.creator).isdigit():
+            creator_defaults = [discord.Object(id=int(draft.creator))]
+        self.creator_select = discord.ui.UserSelect(
+            placeholder="Search for the operation creator",
+            default_values=creator_defaults,
+            min_values=0,
+            max_values=1,
             required=False,
         )
 
@@ -2512,17 +2590,31 @@ class OpInfoEditModal(discord.ui.Modal):
 
         self.add_item(self.description_input)
         self.add_item(self.briefing_input)
-        self.add_item(self.creator_input)
+        self.add_item(discord.ui.Label(
+            text="Creator",
+            description="Select the creator. Leave blank to use your account.",
+            component=self.creator_select,
+        ))
 
     async def on_submit(self, interaction: discord.Interaction):
         draft = self.state.draft
 
         if draft.full_edit_allowed:
-            draft.name = normalize_op_name(str(self.name_input.value))
+            normalized_name = normalize_op_name(str(self.name_input.value))
+            name_error = validate_op_template_name(normalized_name)
+
+            if name_error:
+                await interaction.response.send_message(name_error, ephemeral=True)
+                return
+
+            draft.name = normalized_name
 
         draft.description = clean_text(str(self.description_input.value))
         draft.briefing = clean_text(str(self.briefing_input.value))
-        draft.creator = clean_text(str(self.creator_input.value)) or str(interaction.user.id)
+        draft.creator = (
+            str(self.creator_select.values[0].id)
+            if self.creator_select.values else str(interaction.user.id)
+        )
 
         await interaction.response.edit_message(
             embed=build_edit_op_info_embed(self.state),
@@ -2901,15 +2993,16 @@ class OpTemplatesCog(commands.Cog):
             await interaction.response.send_message("You do not have permission to manage op templates.", ephemeral=True)
             return
 
+        await interaction.response.defer(thinking=True, ephemeral=True)
+
         state = TemplateListState(owner_id=interaction.user.id)
         starting_template_id = resolve_starting_template_id(template)
         if starting_template_id is not None:
             select_template_id(state, starting_template_id)
 
-        await interaction.response.send_message(
+        await interaction.edit_original_response(
             embed=build_templates_embed(state),
             view=TemplateListView(state),
-            ephemeral=True,
         )
 
 

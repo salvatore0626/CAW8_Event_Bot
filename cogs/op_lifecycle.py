@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+from services.admin_log_service import log_admin_action
+from cogs.op_replay import completion_replay_view
 from services.permission_service import (
     require_mission_executer_command,
     member_is_admin,
@@ -61,6 +64,7 @@ from services.op_lifecycle_service import (
     format_timestamp_short,
     get_briefing_conflict,
     get_lifecycle_op,
+    get_next_pending_lifecycle_op,
     get_open_conflict,
     get_user_timezone,
     open_op_and_create_attendance,
@@ -72,6 +76,7 @@ from services.op_lifecycle_service import (
     when_label,
 )
 from services.reward_service import queue_reward_reconciliation
+from services.op_creator_feedback_service import send_op_creator_feedback
 
 from services.situation_room_service import queue_situation_room_refresh
 from services.op_execution_reminder_service import (
@@ -83,6 +88,7 @@ from services.op_execution_reminder_service import (
 async def send_operation_open_announcement(
     interaction: discord.Interaction,
     *,
+    event_id: int,
     op_name: str,
 ) -> None:
     """Best-effort public announcement when an op is opened."""
@@ -106,8 +112,60 @@ async def send_operation_open_announcement(
 
     try:
         await channel.send(
-            f"{interaction.user.mention} has opened {str(op_name).upper()}\n"
-            "Please use /attend"
+            embed=discord.Embed(
+                title="Operation Opened",
+                description=(
+                    f"{interaction.user.mention} has opened "
+                    f"**OP #{int(event_id)} — {str(op_name).upper()}**\n\n"
+                    "Please use `/attend`."
+                ),
+                color=discord.Color.yellow(),
+            )
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+async def send_operation_complete_announcement(
+    interaction: discord.Interaction,
+    *,
+    event_id: int,
+    op_name: str,
+) -> None:
+    """Best-effort public announcement when an op is completed."""
+    # This hook runs after all completion paths, independently of the public
+    # announcement channel and the creator's notification preferences.
+    await send_op_creator_feedback(interaction.client, event_id)
+
+    try:
+        channel_id = int(OPERATION_LIFECYCLE_CHANNEL_ID or 0)
+    except (TypeError, ValueError):
+        channel_id = 0
+
+    if not channel_id:
+        return
+
+    channel = interaction.client.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await interaction.client.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+
+    if not isinstance(channel, discord.abc.Messageable):
+        return
+
+    try:
+        await channel.send(
+            embed=discord.Embed(
+                title="Operation Completed",
+                description=(
+                    f"{interaction.user.mention} has marked "
+                    f"**{str(op_name).upper()} #{int(event_id)}** as complete.\n\n"
+                    "If you didn't get your `/attend` in, please message the Mission Executer."
+                ),
+                color=discord.Color.green(),
+            )
         )
     except (discord.Forbidden, discord.HTTPException):
         pass
@@ -127,6 +185,7 @@ class VoiceChannelSetupResult:
 
 VOICE_CHANNEL_SETUP_TASKS: set[asyncio.Task] = set()
 VOICE_CHANNEL_SETUP_LOCKS: set[str] = set()
+OPEN_TIME_WINDOW_SECONDS = 8 * 60 * 60
 
 
 def configured_flight_voice_channel_ids() -> list[int]:
@@ -471,6 +530,120 @@ def op_text(op: LifecycleOp, timezone_name: str) -> str:
     )
 
 
+def lifecycle_time_window_error(
+    op: LifecycleOp,
+    *,
+    action: str,
+    current_time: int | None = None,
+) -> str | None:
+    now = int(time.time()) if current_time is None else int(current_time)
+    difference = int(op.scheduled_at) - now
+
+    if abs(difference) <= OPEN_TIME_WINDOW_SECONDS:
+        return None
+
+    direction = "from now" if difference > 0 else "ago"
+    hours = abs(difference) / 3600
+    return (
+        f"Only operations scheduled within 8 hours before or after the current time can be {action}.\n"
+        f"OP #{op.event_id} is scheduled <t:{op.scheduled_at}:F> "
+        f"({hours:.1f} hours {direction})."
+    )
+
+
+def open_time_window_error(op: LifecycleOp, *, current_time: int | None = None) -> str | None:
+    return lifecycle_time_window_error(
+        op,
+        action="opened",
+        current_time=current_time,
+    )
+
+
+def start_time_window_error(op: LifecycleOp, *, current_time: int | None = None) -> str | None:
+    return lifecycle_time_window_error(
+        op,
+        action="started",
+        current_time=current_time,
+    )
+
+
+def open_sequence_warning(op: LifecycleOp) -> str | None:
+    if op.status == "Complete":
+        return "⚠️ **This operation is already Complete and will be reopened.**"
+
+    next_op = get_next_pending_lifecycle_op()
+
+    if next_op is None or next_op.event_id == op.event_id:
+        return None
+
+    target_order = (int(op.scheduled_at), int(op.event_id))
+    next_order = (int(next_op.scheduled_at), int(next_op.event_id))
+
+    if target_order <= next_order:
+        return None
+
+    return (
+        "⚠️ **This is after the next pending operation.**\n"
+        f"The next operation is #{next_op.event_id} {next_op.op_name} "
+        f"(<t:{next_op.scheduled_at}:F>)."
+    )
+
+
+def start_sequence_warning(op: LifecycleOp) -> str | None:
+    next_op = get_next_pending_lifecycle_op()
+
+    if next_op is None or next_op.event_id == op.event_id:
+        return None
+
+    target_order = (int(op.scheduled_at), int(op.event_id))
+    next_order = (int(next_op.scheduled_at), int(next_op.event_id))
+
+    if next_op.status != "Scheduled" or target_order <= next_order:
+        return None
+
+    return (
+        "⚠️ **This is not the next scheduled operation.**\n"
+        f"The next scheduled operation is #{next_op.event_id} {next_op.op_name} "
+        f"(<t:{next_op.scheduled_at}:F>)."
+    )
+
+
+def log_lifecycle_status_change(
+    *,
+    action: str,
+    command: str,
+    event_id: int,
+    op_name: str,
+    scheduled_at: int,
+    before_status: str,
+    after_status: str,
+    performed_by_id: int | str,
+    attendance_slots_created: int | None = None,
+) -> None:
+    before = {
+        "command": command,
+        "event_id": int(event_id),
+        "operation": str(op_name),
+        "scheduled_at": int(scheduled_at),
+        "status": str(before_status),
+    }
+    after = {
+        "event_id": int(event_id),
+        "operation": str(op_name),
+        "status": str(after_status),
+    }
+
+    if attendance_slots_created is not None:
+        after["attendance_slots_created"] = int(attendance_slots_created)
+
+    log_admin_action(
+        action=action,
+        performed_by_id=performed_by_id,
+        before_json=before,
+        after_json=after,
+    )
+
+
 class CancelLifecycleButton(discord.ui.Button):
     def __init__(self):
         super().__init__(
@@ -527,8 +700,21 @@ class ConfirmStartButton(discord.ui.Button):
 
         await interaction.response.defer()
 
+        target_op = get_lifecycle_op(self.view.op.event_id)
+        if target_op is None:
+            await interaction.followup.send(
+                "That scheduled op was not found.",
+                ephemeral=True,
+            )
+            return
+
+        time_error = start_time_window_error(target_op)
+        if time_error:
+            await interaction.followup.send(time_error, ephemeral=True)
+            return
+
         try:
-            start_op(self.view.op.event_id)
+            start_op(target_op.event_id)
         except Exception as error:
             await interaction.followup.send(
                 f"Failed to start op: `{error}`",
@@ -543,8 +729,8 @@ class ConfirmStartButton(discord.ui.Button):
 
         vc_setup_started = launch_flight_voice_channel_setup(
             interaction=interaction,
-            event_id=self.view.op.event_id,
-            op_name=self.view.op.op_name,
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
         )
 
         vc_text = (
@@ -557,7 +743,7 @@ class ConfirmStartButton(discord.ui.Button):
             embed=discord.Embed(
                 title="Op Started",
                 description=(
-                    f"#{self.view.op.event_id} {self.view.op.op_name} is now `Briefing`.\n"
+                    f"#{target_op.event_id} {target_op.op_name} is now `Briefing`.\n"
                     "Reservation slots for this op are now locked.\n"
                     f"{vc_text}"
                 ),
@@ -607,10 +793,23 @@ class CompleteOpenThenStartButton(discord.ui.Button):
 
         await interaction.response.defer()
 
+        target_op = get_lifecycle_op(self.view.target_op.event_id)
+        if target_op is None:
+            await interaction.followup.send(
+                "That scheduled op was not found.",
+                ephemeral=True,
+            )
+            return
+
+        time_error = start_time_window_error(target_op)
+        if time_error:
+            await interaction.followup.send(time_error, ephemeral=True)
+            return
+
         try:
             complete_then_start(
                 complete_event_id=self.view.open_conflict.event_id,
-                start_event_id=self.view.target_op.event_id,
+                start_event_id=target_op.event_id,
             )
         except Exception as error:
             await interaction.followup.send(
@@ -618,6 +817,22 @@ class CompleteOpenThenStartButton(discord.ui.Button):
                 ephemeral=True,
             )
             return
+
+        log_lifecycle_status_change(
+            action="event_completed",
+            command="/start",
+            event_id=self.view.open_conflict.event_id,
+            op_name=self.view.open_conflict.op_name,
+            scheduled_at=self.view.open_conflict.scheduled_at,
+            before_status=self.view.open_conflict.status,
+            after_status="Complete",
+            performed_by_id=interaction.user.id,
+        )
+        await send_operation_complete_announcement(
+            interaction,
+            event_id=self.view.open_conflict.event_id,
+            op_name=self.view.open_conflict.op_name,
+        )
 
         forget_op_opened(self.view.open_conflict.event_id)
 
@@ -632,8 +847,8 @@ class CompleteOpenThenStartButton(discord.ui.Button):
 
         vc_setup_started = launch_flight_voice_channel_setup(
             interaction=interaction,
-            event_id=self.view.target_op.event_id,
-            op_name=self.view.target_op.op_name,
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
         )
 
         vc_text = (
@@ -647,12 +862,12 @@ class CompleteOpenThenStartButton(discord.ui.Button):
                 title="Op Swapped",
                 description=(
                     f"Completed #{self.view.open_conflict.event_id} {self.view.open_conflict.op_name}.\n"
-                    f"Started #{self.view.target_op.event_id} {self.view.target_op.op_name} as `Briefing`.\n"
+                    f"Started #{target_op.event_id} {target_op.op_name} as `Briefing`.\n"
                     "Reservation slots for the started op are now locked.\n"
                     f"{vc_text}"
                 ),
             ),
-            view=None,
+            view=completion_replay_view(interaction, self.view.open_conflict.event_id, self.view.open_conflict.op_name),
         )
 
 
@@ -698,10 +913,23 @@ class CompleteOpenThenOpenButton(discord.ui.Button):
 
         await interaction.response.defer()
 
+        target_op = get_lifecycle_op(self.view.target_op.event_id)
+        if target_op is None:
+            await interaction.followup.send(
+                "That scheduled op was not found.",
+                ephemeral=True,
+            )
+            return
+
+        time_error = open_time_window_error(target_op)
+        if time_error:
+            await interaction.followup.send(time_error, ephemeral=True)
+            return
+
         try:
             created_count = complete_then_open(
                 complete_event_id=self.view.open_conflict.event_id,
-                open_event_id=self.view.target_op.event_id,
+                open_event_id=target_op.event_id,
             )
         except Exception as error:
             await interaction.followup.send(
@@ -710,15 +938,43 @@ class CompleteOpenThenOpenButton(discord.ui.Button):
             )
             return
 
+        log_lifecycle_status_change(
+            action="event_completed",
+            command="/open",
+            event_id=self.view.open_conflict.event_id,
+            op_name=self.view.open_conflict.op_name,
+            scheduled_at=self.view.open_conflict.scheduled_at,
+            before_status=self.view.open_conflict.status,
+            after_status="Complete",
+            performed_by_id=interaction.user.id,
+        )
+        log_lifecycle_status_change(
+            action="event_opened",
+            command="/open",
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
+            scheduled_at=target_op.scheduled_at,
+            before_status=target_op.status,
+            after_status="Open",
+            performed_by_id=interaction.user.id,
+            attendance_slots_created=created_count,
+        )
+        await send_operation_complete_announcement(
+            interaction,
+            event_id=self.view.open_conflict.event_id,
+            op_name=self.view.open_conflict.op_name,
+        )
+
         forget_op_opened(self.view.open_conflict.event_id)
         remember_op_opened(
-            event_id=self.view.target_op.event_id,
-            op_name=self.view.target_op.op_name,
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
             opener_id=interaction.user.id,
         )
         await send_operation_open_announcement(
             interaction,
-            op_name=self.view.target_op.op_name,
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
         )
 
         queue_situation_room_refresh(
@@ -735,11 +991,11 @@ class CompleteOpenThenOpenButton(discord.ui.Button):
                 title="Op Swapped",
                 description=(
                     f"Completed #{self.view.open_conflict.event_id} {self.view.open_conflict.op_name}.\n"
-                    f"Opened #{self.view.target_op.event_id} {self.view.target_op.op_name}.\n"
+                    f"Opened #{target_op.event_id} {target_op.op_name}.\n"
                     f"Attendance slots created: `{created_count}`"
                 ),
             ),
-            view=None,
+            view=completion_replay_view(interaction, self.view.open_conflict.event_id, self.view.open_conflict.op_name),
         )
 
 
@@ -782,8 +1038,21 @@ class ConfirmOpenButton(discord.ui.Button):
 
         await interaction.response.defer()
 
+        target_op = get_lifecycle_op(self.view.op.event_id)
+        if target_op is None:
+            await interaction.followup.send(
+                "That scheduled op was not found.",
+                ephemeral=True,
+            )
+            return
+
+        time_error = open_time_window_error(target_op)
+        if time_error:
+            await interaction.followup.send(time_error, ephemeral=True)
+            return
+
         try:
-            created_count = open_op_and_create_attendance(self.view.op.event_id)
+            created_count = open_op_and_create_attendance(target_op.event_id)
         except Exception as error:
             await interaction.followup.send(
                 f"Failed to open op: `{error}`",
@@ -791,14 +1060,27 @@ class ConfirmOpenButton(discord.ui.Button):
             )
             return
 
+        log_lifecycle_status_change(
+            action="event_opened",
+            command="/open",
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
+            scheduled_at=target_op.scheduled_at,
+            before_status=target_op.status,
+            after_status="Open",
+            performed_by_id=interaction.user.id,
+            attendance_slots_created=created_count,
+        )
+
         remember_op_opened(
-            event_id=self.view.op.event_id,
-            op_name=self.view.op.op_name,
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
             opener_id=interaction.user.id,
         )
         await send_operation_open_announcement(
             interaction,
-            op_name=self.view.op.op_name,
+            event_id=target_op.event_id,
+            op_name=target_op.op_name,
         )
 
         queue_situation_room_refresh(
@@ -810,7 +1092,7 @@ class ConfirmOpenButton(discord.ui.Button):
             embed=discord.Embed(
                 title="Op Opened",
                 description=(
-                    f"#{self.view.op.event_id} {self.view.op.op_name} is now `Open`.\n"
+                    f"#{target_op.event_id} {target_op.op_name} is now `Open`.\n"
                     f"Attendance slots created: `{created_count}`"
                 ),
             ),
@@ -866,6 +1148,22 @@ class ConfirmCompleteButton(discord.ui.Button):
             )
             return
 
+        log_lifecycle_status_change(
+            action="event_completed",
+            command="/complete",
+            event_id=self.view.op.event_id,
+            op_name=self.view.op.op_name,
+            scheduled_at=self.view.op.scheduled_at,
+            before_status=self.view.op.status,
+            after_status="Complete",
+            performed_by_id=interaction.user.id,
+        )
+        await send_operation_complete_announcement(
+            interaction,
+            event_id=self.view.op.event_id,
+            op_name=self.view.op.op_name,
+        )
+
         forget_op_opened(self.view.op.event_id)
 
         queue_situation_room_refresh(
@@ -885,7 +1183,7 @@ class ConfirmCompleteButton(discord.ui.Button):
                     "Open attendance slots were set to `complete`."
                 ),
             ),
-            view=None,
+            view=completion_replay_view(interaction, self.view.op.event_id, self.view.op.op_name),
         )
 
 
@@ -951,6 +1249,11 @@ class OpLifecycleCog(commands.Cog):
             )
             return
 
+        time_error = start_time_window_error(target_op)
+        if time_error:
+            await interaction.response.send_message(time_error, ephemeral=True)
+            return
+
         timezone_name = get_user_timezone(str(interaction.user.id))
 
         briefing_conflict = get_briefing_conflict(exclude_event_id=target_op.event_id)
@@ -969,6 +1272,7 @@ class OpLifecycleCog(commands.Cog):
             )
             return
 
+        sequence_warning = start_sequence_warning(target_op)
         open_conflict = get_open_conflict(exclude_event_id=target_op.event_id)
 
         if open_conflict is not None:
@@ -979,6 +1283,7 @@ class OpLifecycleCog(commands.Cog):
                         "There is already an op in `Open`.\n\n"
                         f"{conflict_text(open_conflict, timezone_name)}\n\n"
                         "You can complete that op and then start the selected op."
+                        + (f"\n\n{sequence_warning}" if sequence_warning else "")
                     ),
                 ),
                 view=CompleteOpenThenStartView(
@@ -997,6 +1302,7 @@ class OpLifecycleCog(commands.Cog):
                 description=(
                     f"{op_text(target_op, timezone_name)}\n\n"
                     "This will set the op to `Briefing` and lock all reservation slots for this op."
+                    + (f"\n\n{sequence_warning}" if sequence_warning else "")
                 ),
             ),
             view=ConfirmStartView(
@@ -1048,6 +1354,12 @@ class OpLifecycleCog(commands.Cog):
             )
             return
 
+        time_error = open_time_window_error(target_op)
+        if time_error:
+            await interaction.response.send_message(time_error, ephemeral=True)
+            return
+
+        sequence_warning = open_sequence_warning(target_op)
         conflict = get_open_conflict(exclude_event_id=target_op.event_id)
 
         if conflict is not None:
@@ -1059,6 +1371,7 @@ class OpLifecycleCog(commands.Cog):
                         "There is already an op in `Open`.\n\n"
                         f"{conflict_text(conflict, timezone_name)}\n\n"
                         "You can complete that op and immediately open the selected op."
+                        + (f"\n\n{sequence_warning}" if sequence_warning else "")
                     ),
                 ),
                 view=CompleteOpenThenOpenView(
@@ -1073,8 +1386,8 @@ class OpLifecycleCog(commands.Cog):
 
         timezone_name = get_user_timezone(str(interaction.user.id))
 
-        reopen_note = (
-            "This completed op will be reopened. Previously empty completed attendance slots will be changed back to open."
+        action_note = (
+            "Previously empty completed attendance slots will be changed back to open."
             if target_op.status == "Complete"
             else "This will set the op to `Open` and create attendance slots from the flight template."
         )
@@ -1084,7 +1397,8 @@ class OpLifecycleCog(commands.Cog):
                 title="Open Completed Op?" if target_op.status == "Complete" else "Open Scheduled Op?",
                 description=(
                     f"{op_text(target_op, timezone_name)}\n\n"
-                    f"{reopen_note}"
+                    f"{action_note}"
+                    + (f"\n\n{sequence_warning}" if sequence_warning else "")
                 ),
             ),
             view=ConfirmOpenView(

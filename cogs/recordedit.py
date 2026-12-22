@@ -8,6 +8,7 @@ from discord.ext import commands
 from services.permission_service import (
     require_admin_command,
     member_is_admin,
+    instructor_role_ids,
 )
 
 try:
@@ -118,7 +119,7 @@ class EditDraft:
 def configured_role_ids() -> set[int]:
     role_ids: set[int] = set()
 
-    for value in [STAFF_ROLE, MISSION_EXECUTER_ROLE, INSTRUCTOR_ROLE]:
+    for value in [STAFF_ROLE, MISSION_EXECUTER_ROLE, *instructor_role_ids()]:
         try:
             if value:
                 role_ids.add(int(value))
@@ -498,14 +499,19 @@ class RecordEditView(discord.ui.View):
 
         records = get_attendance_records(event_id)
 
-        selected_record = records[selected_index] if records and 0 <= selected_index < len(records) else None
-        selected_is_empty = bool(selected_record is not None and not selected_record.discord_id)
+        self.selected_index = selected_index % len(records) if records else 0
+        selected_record = records[self.selected_index] if records else None
+        has_record = bool(selected_record is not None and selected_record.discord_id)
+        has_empty_slot = any(not record.discord_id for record in records)
 
-        self.add_item(PrevButton(disabled=selected_index <= 0, row=0))
+        self.add_item(PrevButton(disabled=not records, row=0))
+        self.add_item(PageUpButton(disabled=not records, row=0))
         self.add_item(CancelButton(row=0))
-        self.add_item(EditButton(disabled=not records, is_empty=selected_is_empty, row=0))
-        self.add_item(DeleteButton(disabled=not records or selected_is_empty, is_empty=selected_is_empty, row=0))
-        self.add_item(NextButton(disabled=selected_index >= len(records) - 1 or not records, row=0))
+        self.add_item(PageDownButton(disabled=not records, row=0))
+        self.add_item(NextButton(disabled=not records, row=0))
+        self.add_item(EditButton(disabled=not has_record, row=1))
+        self.add_item(DeleteButton(disabled=not has_record, row=1))
+        self.add_item(AddButton(disabled=not has_empty_slot, row=1))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -525,7 +531,7 @@ class RecordEditView(discord.ui.View):
         if not records:
             self.selected_index = 0
         else:
-            self.selected_index = max(0, min(self.selected_index, len(records) - 1))
+            self.selected_index %= len(records)
 
         await safe_show_recordedit_view(
             interaction=interaction,
@@ -536,10 +542,22 @@ class RecordEditView(discord.ui.View):
         )
 
 
+
+def navigation_index(index: int, step: int, total: int) -> int:
+    if total <= 0:
+        return 0
+    candidate = index + step
+    if candidate < 0:
+        return total - 1
+    if candidate >= total:
+        return 0
+    return candidate
+
+
 class PrevButton(discord.ui.Button):
     def __init__(self, disabled: bool, row: int):
         super().__init__(
-            label="Prev",
+            label="Up",
             style=discord.ButtonStyle.secondary,
             disabled=disabled,
             row=row,
@@ -547,14 +565,16 @@ class PrevButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, RecordEditView)
-        self.view.selected_index -= 1
+        self.view.selected_index = navigation_index(
+            self.view.selected_index, -1, len(get_attendance_records(self.view.event_id)),
+        )
         await self.view.refresh(interaction)
 
 
 class NextButton(discord.ui.Button):
     def __init__(self, disabled: bool, row: int):
         super().__init__(
-            label="Next",
+            label="Down",
             style=discord.ButtonStyle.secondary,
             disabled=disabled,
             row=row,
@@ -562,64 +582,101 @@ class NextButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, RecordEditView)
-        self.view.selected_index += 1
+        self.view.selected_index = navigation_index(
+            self.view.selected_index, 1, len(get_attendance_records(self.view.event_id)),
+        )
         await self.view.refresh(interaction)
 
 
-class EditButton(discord.ui.Button):
-    def __init__(self, disabled: bool, is_empty: bool, row: int):
-        super().__init__(
-            label="Add" if is_empty else "Edit",
-            style=discord.ButtonStyle.success if is_empty else discord.ButtonStyle.primary,
-            disabled=disabled,
-            row=row,
-        )
+class PageUpButton(PrevButton):
+    def __init__(self, disabled: bool, row: int):
+        super().__init__(disabled=disabled, row=row)
+        self.label = "Pg Up"
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, RecordEditView)
+        self.view.selected_index = navigation_index(
+            self.view.selected_index, -10, len(get_attendance_records(self.view.event_id)),
+        )
+        await self.view.refresh(interaction)
 
+
+class PageDownButton(NextButton):
+    def __init__(self, disabled: bool, row: int):
+        super().__init__(disabled=disabled, row=row)
+        self.label = "Pg Down"
+
+    async def callback(self, interaction: discord.Interaction):
+        assert isinstance(self.view, RecordEditView)
+        self.view.selected_index = navigation_index(
+            self.view.selected_index, 10, len(get_attendance_records(self.view.event_id)),
+        )
+        await self.view.refresh(interaction)
+
+
+async def open_attendance_editor(interaction, view, record, selected_index):
+    draft = EditDraft(
+        entry_id=record.entry_id,
+        event_id=view.event_id,
+        discord_id=record.discord_id,
+        user_name=record.user_name,
+        slot=record.slot,
+        aircraft=record.aircraft,
+        combat_deaths=record.combat_deaths,
+        landing_type=record.landing_type,
+        wires=record.wires,
+        bolters=record.bolters,
+        attend_type=record.attend_type or "manual",
+    )
+
+    await interaction.response.edit_message(
+        embed=build_edit_page_one_embed(draft),
+        view=RecordEditEditPageOne(
+            owner_id=view.owner_id,
+            timezone_name=view.timezone_name,
+            event_id=view.event_id,
+            selected_index=selected_index,
+            draft=draft,
+        ),
+    )
+
+
+class EditButton(discord.ui.Button):
+    def __init__(self, disabled: bool, row: int):
+        super().__init__(label="Edit", style=discord.ButtonStyle.primary, disabled=disabled, row=row)
+
+    async def callback(self, interaction: discord.Interaction):
+        assert isinstance(self.view, RecordEditView)
         records = get_attendance_records(self.view.event_id)
-
-        if not records:
-            await interaction.response.send_message(
-                "There are no attendance records to edit.",
-                ephemeral=True,
-            )
+        index = self.view.selected_index
+        if not 0 <= index < len(records) or not records[index].discord_id:
+            await interaction.response.send_message("Select an occupied attendance record to edit.", ephemeral=True)
             return
+        await open_attendance_editor(interaction, self.view, records[index], index)
 
-        record = records[self.view.selected_index]
 
-        draft = EditDraft(
-            entry_id=record.entry_id,
-            event_id=self.view.event_id,
-            discord_id=record.discord_id,
-            user_name=record.user_name,
-            slot=record.slot,
-            aircraft=record.aircraft,
-            combat_deaths=record.combat_deaths,
-            landing_type=record.landing_type,
-            wires=record.wires,
-            bolters=record.bolters,
-            attend_type=record.attend_type or "manual",
-        )
+class AddButton(discord.ui.Button):
+    def __init__(self, disabled: bool, row: int):
+        super().__init__(label="Add", style=discord.ButtonStyle.success, disabled=disabled, row=row)
 
-        await interaction.response.edit_message(
-            embed=build_edit_page_one_embed(draft),
-            view=RecordEditEditPageOne(
-                owner_id=self.view.owner_id,
-                timezone_name=self.view.timezone_name,
-                event_id=self.view.event_id,
-                selected_index=self.view.selected_index,
-                draft=draft,
-            ),
-        )
+    async def callback(self, interaction: discord.Interaction):
+        assert isinstance(self.view, RecordEditView)
+        records = get_attendance_records(self.view.event_id)
+        # Search forward, wrapping once, so Add works from anywhere in the list.
+        for offset in range(1, len(records) + 1):
+            index = (self.view.selected_index + offset) % len(records)
+            if not records[index].discord_id:
+                self.view.selected_index = index
+                await open_attendance_editor(interaction, self.view, records[index], index)
+                return
+        await interaction.response.send_message("There are no empty attendance slots available.", ephemeral=True)
 
 
 class DeleteButton(discord.ui.Button):
-    def __init__(self, disabled: bool, is_empty: bool, row: int):
+    def __init__(self, disabled: bool, row: int):
         super().__init__(
             label="Delete",
-            style=discord.ButtonStyle.secondary if is_empty else discord.ButtonStyle.danger,
+            style=discord.ButtonStyle.danger,
             disabled=disabled,
             row=row,
         )
@@ -636,6 +693,9 @@ class DeleteButton(discord.ui.Button):
             )
             return
 
+        if not 0 <= self.view.selected_index < len(records) or not records[self.view.selected_index].discord_id:
+            await interaction.response.send_message("Select an occupied attendance record to delete.", ephemeral=True)
+            return
         record = records[self.view.selected_index]
 
         await interaction.response.edit_message(
@@ -764,7 +824,7 @@ class RecordEditEditPageOne(discord.ui.View):
         self.selected_index = selected_index
         self.draft = draft
 
-        self.add_item(EditDiscordIdButton(row=0))
+        self.add_item(SelectUserButton(row=0))
         self.add_item(EditSlotSelect(draft))
         self.add_item(EditCancelButton(draft, row=2))
         self.add_item(EditBackToListButton(row=2))
@@ -793,34 +853,58 @@ class RecordEditEditPageOne(discord.ui.View):
         )
 
 
-class EditDiscordIdButton(discord.ui.Button):
+class SelectUserButton(discord.ui.Button):
     def __init__(self, row: int):
         super().__init__(
-            label="Discord ID",
+            label="Select User",
             style=discord.ButtonStyle.primary,
             row=row,
         )
 
     async def callback(self, interaction: discord.Interaction):
         assert isinstance(self.view, RecordEditEditPageOne)
-        await interaction.response.send_modal(EditDiscordIdModal(self.view))
+        if not hasattr(discord.ui, "Label"):
+            await interaction.response.send_message(
+                "The user picker requires discord.py 2.6.4 or newer. Update discord.py and restart Airboss.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(SelectUserModal(self.view))
 
 
-class EditDiscordIdModal(discord.ui.Modal):
+class SelectUserModal(discord.ui.Modal):
     def __init__(self, parent_view: RecordEditEditPageOne):
-        super().__init__(title="Edit Attendance Discord ID")
+        super().__init__(title="Select Attendance User")
         self.parent_view = parent_view
-        self.discord_id_input = discord.ui.TextInput(
-            label="Discord ID",
-            required=False,
-            max_length=32,
-            default=parent_view.draft.discord_id or "",
+        defaults = []
+        discord_id = parent_view.draft.discord_id
+        if discord_id and str(discord_id).isdigit():
+            defaults = [discord.Object(id=int(discord_id))]
+        self.user_select = discord.ui.UserSelect(
+            placeholder="Search for a member",
+            min_values=1,
+            max_values=1,
+            required=True,
+            default_values=defaults,
         )
-        self.add_item(self.discord_id_input)
+        self.add_item(discord.ui.Label(text="Select User", component=self.user_select))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.parent_view.owner_id:
+            await interaction.response.send_message(
+                "Only the person who opened /recordedit can use these controls.",
+                ephemeral=True,
+            )
+            return False
+        return True
 
     async def on_submit(self, interaction: discord.Interaction):
-        value = str(self.discord_id_input.value or "").strip()
-        self.parent_view.draft.discord_id = value or None
+        if not self.user_select.values:
+            await interaction.response.send_message("Select a user first.", ephemeral=True)
+            return
+        user = self.user_select.values[0]
+        self.parent_view.draft.discord_id = str(user.id)
+        self.parent_view.draft.user_name = user.name
         await self.parent_view.refresh(interaction)
 
 
@@ -1290,7 +1374,7 @@ class EditCancelButton(discord.ui.Button):
 class CancelButton(discord.ui.Button):
     def __init__(self, row: int):
         super().__init__(
-            label="Exit",
+            label="Quit",
             style=discord.ButtonStyle.secondary,
             row=row,
         )
@@ -1357,7 +1441,7 @@ def build_edit_page_one_embed(draft: EditDraft) -> discord.Embed:
             f"**Stored Username:** `{draft.user_name or 'EMPTY'}`\n"
             f"**Slot:** `{draft.slot or 'NO SLOT'}`\n"
             f"**Aircraft:** `{draft.aircraft or 'Unknown'}`\n\n"
-            "Use **Discord ID** to change who this attendance belongs to. "
+            "Use **Select User** to change who this attendance belongs to. "
             "On save, the bot will look up that Discord ID in the `users` table and store the matching Discord username."
         ),
     )

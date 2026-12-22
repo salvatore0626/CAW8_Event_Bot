@@ -61,6 +61,9 @@ from services.qualification_record_service import (
 from services.permission_service import (
     require_instructor_command,
     member_is_admin,
+    member_is_instructor,
+    flight_lead_role_ids,
+    member_has_any_role,
 )
 from services.user_settings_service import ensure_user_and_settings
 
@@ -71,6 +74,15 @@ ANSI_GREEN = "\u001b[32m"
 ANSI_YELLOW = "\u001b[33m"
 ANSI_BOLD = "\u001b[1m"
 ANSI_WHITE = "\u001b[37m"
+
+FILING_CABINET_VISIBILITY_CHOICES = [
+    app_commands.Choice(name="Public", value="public"),
+    app_commands.Choice(name="Hidden", value="hidden"),
+]
+
+
+def filing_cabinet_is_hidden(value: str | None) -> bool:
+    return str(value or "hidden").strip().casefold() == "hidden"
 
 
 RATING_LABELS = {
@@ -142,7 +154,7 @@ class AvailabilityFormRecord:
 def has_instructor_role(member: discord.Member) -> bool:
     if member_is_admin(member):
         return True
-    return any(role.id == INSTRUCTOR_ROLE for role in member.roles)
+    return member_is_instructor(member)
 
 
 
@@ -181,7 +193,7 @@ def mission_executer_role_ids() -> list[int]:
 def filing_cabinet_role_labels(member: discord.Member) -> list[str]:
     labels: list[str] = []
 
-    if member_has_role_id(member, FLIGHT_LEAD_ROLE):
+    if member_has_any_role(member, flight_lead_role_ids()):
         labels.append("Flight Leader")
 
     if member_has_role_id(member, EW_QUALIFIED_ROLE):
@@ -783,6 +795,11 @@ def build_qual_record_embed(
             f"**Instructor:** "
             f"{f'<@{selected.instructor_discord_id}>' if selected.instructor_discord_id else (selected.instructor_username or 'Unknown')}\n"
             f"**Created:** {timestamp_text(selected.created_at)}"
+            + (
+                f"\n**Edited:** {timestamp_text(selected.updated_at)}"
+                if selected.updated_at is not None and selected.updated_at != selected.created_at
+                else ""
+            )
         ),
         inline=False,
     )
@@ -835,9 +852,6 @@ def build_qual_record_embed(
         inline=False,
     )
 
-    embed.set_footer(
-        text="Menu columns: A/G | A/A | Form | Tank | Case1 | Carrier | Result"
-    )
 
     return embed
 
@@ -1144,7 +1158,6 @@ def build_flight_lead_review_record_embed(
         inline=False,
     )
 
-    embed.set_footer(text="FL review rows use the Flight Lead's 1-1 attendance ID in the menu.")
 
     return embed
 
@@ -1351,6 +1364,9 @@ class QualificationRecordView(PrivateTimeoutView):
         self.add_item(PrevAttemptButton(disabled=len(self.attempts) <= 1))
         self.add_item(NextAttemptButton(disabled=len(self.attempts) <= 1))
         self.add_item(AddNoteButton())
+        record = self.selected_record
+        if isinstance(record, QualAttemptRecord) and str(record.instructor_discord_id) == str(owner_id):
+            self.add_item(EditQualRecordButton())
 
     @property
     def selected_record(self) -> Any | None:
@@ -1526,7 +1542,7 @@ class AddNoteButton(discord.ui.Button):
 class PrevAttemptButton(discord.ui.Button):
     def __init__(self, disabled: bool):
         super().__init__(
-            label="Prev",
+            label="Up",
             style=discord.ButtonStyle.primary,
             disabled=disabled,
             row=1,
@@ -1545,7 +1561,7 @@ class PrevAttemptButton(discord.ui.Button):
 class NextAttemptButton(discord.ui.Button):
     def __init__(self, disabled: bool):
         super().__init__(
-            label="Next",
+            label="Down",
             style=discord.ButtonStyle.primary,
             disabled=disabled,
             row=1,
@@ -1561,20 +1577,101 @@ class NextAttemptButton(discord.ui.Button):
         await self.view.refresh(interaction)
 
 
+async def open_filing_cabinet_for_user(
+    interaction: discord.Interaction,
+    user: discord.Member,
+) -> None:
+    ensure_user_and_settings(user)
+
+    is_flight_lead = member_has_any_role(user, flight_lead_role_ids())
+    stats = get_filing_cabinet_user_stats(
+        str(user.id),
+        include_flight_lead_reviews=is_flight_lead,
+    )
+
+    qual_attempts = get_qualification_attempts_for_user(str(user.id))
+    qual_request_records = get_mia_and_denied_qual_requests_for_user(str(user.id))
+    ew_attempts = get_ew_quiz_attempts_for_user(str(user.id))
+    asvab_attempts = get_asvab_attempts_for_user(str(user.id))
+    fl_review_attempts = stats.flight_lead_reviews if is_flight_lead else []
+    attendance_attempts = attendance_records_for_user(str(user.id))
+    user_note_attempts = get_user_notes_for_user(str(user.id))
+    availability_record = AvailabilityFormRecord(
+        discord_id=str(user.id),
+        timezone=stats.timezone,
+        days=get_availability_days(str(user.id)),
+    )
+    attempts: list[Any] = [
+        *qual_attempts,
+        *qual_request_records,
+        *ew_attempts,
+        *asvab_attempts,
+        *fl_review_attempts,
+        *attendance_attempts,
+        *user_note_attempts,
+        availability_record,
+    ]
+
+    # Every record is ordered newest-to-oldest before filters are applied.
+    attempts.sort(key=record_created_timestamp, reverse=True)
+
+    view = QualificationRecordView(
+        owner_id=interaction.user.id,
+        target_user=user,
+        all_attempts=attempts,
+        stats=stats,
+        is_flight_lead=is_flight_lead,
+        selected_record=attempts[0] if attempts else None,
+    )
+
+    await interaction.edit_original_response(
+        embed=view.build_embed(),
+        view=view,
+    )
+    await bind_view_to_original_response(interaction, view)
+
+
 class FilingCabinetCommands(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.filing_cabinet_menu = app_commands.ContextMenu(
+            name="Filing Cabinet",
+            callback=self.filing_cabinet_context_menu,
+        )
+
+    async def cog_load(self):
+        self.bot.tree.add_command(self.filing_cabinet_menu)
+
+    async def cog_unload(self):
+        self.bot.tree.remove_command(
+            self.filing_cabinet_menu.name,
+            type=self.filing_cabinet_menu.type,
+        )
+
+    @app_commands.guild_only()
+    async def filing_cabinet_context_menu(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+    ):
+        # Reuse the slash command's permission checks and private response.
+        await self.filingcabinet_command.callback(self, interaction, user, "hidden")
 
     @app_commands.command(
         name="filingcabinet",
         description="View a user's filing cabinet records.",
     )
-    @app_commands.describe(user="User to view qualification records for")
+    @app_commands.describe(
+        user="User to view qualification records for",
+        visibility="Whether the response is public or only visible to you.",
+    )
+    @app_commands.choices(visibility=FILING_CABINET_VISIBILITY_CHOICES)
     @app_commands.guild_only()
     async def filingcabinet_command(
         self,
         interaction: discord.Interaction,
         user: discord.Member,
+        visibility: str = "hidden",
     ):
         if not await require_instructor_command(interaction):
             return
@@ -1592,56 +1689,31 @@ class FilingCabinetCommands(commands.Cog):
             )
             return
 
-        ensure_user_and_settings(user)
-
-        is_flight_lead = member_has_role_id(user, FLIGHT_LEAD_ROLE)
-        stats = get_filing_cabinet_user_stats(
-            str(user.id),
-            include_flight_lead_reviews=is_flight_lead,
-        )
-
-        qual_attempts = get_qualification_attempts_for_user(str(user.id))
-        qual_request_records = get_mia_and_denied_qual_requests_for_user(str(user.id))
-        ew_attempts = get_ew_quiz_attempts_for_user(str(user.id))
-        asvab_attempts = get_asvab_attempts_for_user(str(user.id))
-        fl_review_attempts = stats.flight_lead_reviews if is_flight_lead else []
-        attendance_attempts = attendance_records_for_user(str(user.id))
-        user_note_attempts = get_user_notes_for_user(str(user.id))
-        availability_record = AvailabilityFormRecord(
-            discord_id=str(user.id),
-            timezone=stats.timezone,
-            days=get_availability_days(str(user.id)),
-        )
-        attempts: list[Any] = [
-            *qual_attempts,
-            *qual_request_records,
-            *ew_attempts,
-            *asvab_attempts,
-            *fl_review_attempts,
-            *attendance_attempts,
-            *user_note_attempts,
-            availability_record,
-        ]
-
-        # Every record is ordered newest-to-oldest before filters are applied.
-        attempts.sort(key=record_created_timestamp, reverse=True)
-
-        view = QualificationRecordView(
-            owner_id=interaction.user.id,
-            target_user=user,
-            all_attempts=attempts,
-            stats=stats,
-            is_flight_lead=is_flight_lead,
-            selected_record=attempts[0] if attempts else None,
-        )
-
-        await interaction.response.send_message(
-            embed=view.build_embed(),
-            view=view,
-            ephemeral=True,
-        )
-        await bind_view_to_original_response(interaction, view)
+        hidden = filing_cabinet_is_hidden(visibility)
+        await interaction.response.defer(thinking=True, ephemeral=hidden)
+        await open_filing_cabinet_for_user(interaction, user)
 
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(FilingCabinetCommands(bot))
+
+
+class EditQualRecordButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Edit qual record", style=discord.ButtonStyle.primary, row=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        from cogs.paperwork import PaperworkView, build_page_embed, load_qual_edit_draft
+        assert isinstance(self.view, QualificationRecordView)
+        record = self.view.selected_record
+        if not isinstance(record, QualAttemptRecord):
+            await interaction.response.send_message("Select a qualification record first.", ephemeral=True)
+            return
+        try:
+            draft = load_qual_edit_draft(record.id, interaction.user.id)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            embed=build_page_embed(draft, 1, []),
+            view=PaperworkView(interaction.user.id, draft, 1), ephemeral=True)

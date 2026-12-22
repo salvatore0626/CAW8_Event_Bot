@@ -1061,6 +1061,7 @@ def flight_lead_reviews_for_user(discord_id: str) -> list[FlightLeadReviewRecord
             FROM attendance
             WHERE discord_id = ?
               AND status IN ('submitted', 'complete')
+              AND landing_type IN ('Arrested', 'Airfield', 'Vertical', 'FTR')
               AND slot IS NOT NULL
             ORDER BY scheduled_op_id ASC, entry_id ASC
             """,

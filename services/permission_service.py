@@ -28,16 +28,22 @@ except ImportError:
     MISSION_QUALIFIED_ROLE = 0
 
 
+def configured_role_ids(value) -> set[int]:
+    """Accept a role-ID list, or a legacy single ID."""
+    values = value if isinstance(value, (list, tuple, set)) else [value]
+    ids: set[int] = set()
+    for item in values:
+        try:
+            role_id = int(item or 0)
+        except (TypeError, ValueError):
+            continue
+        if role_id > 0:
+            ids.add(role_id)
+    return ids
+
+
 def _single_role_id(value) -> set[int]:
-    try:
-        role_id = int(value or 0)
-    except Exception:
-        return set()
-
-    if role_id <= 0:
-        return set()
-
-    return {role_id}
+    return configured_role_ids(value)
 
 
 def admin_role_ids() -> set[int]:
@@ -49,11 +55,11 @@ def mission_executer_role_ids() -> set[int]:
 
 
 def flight_lead_role_ids() -> set[int]:
-    return _single_role_id(FLIGHT_LEAD_ROLE)
+    return configured_role_ids(FLIGHT_LEAD_ROLE)
 
 
 def instructor_role_ids() -> set[int]:
-    return _single_role_id(INSTRUCTOR_ROLE)
+    return configured_role_ids(INSTRUCTOR_ROLE)
 
 
 def mission_qualified_role_ids() -> set[int]:

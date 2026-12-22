@@ -567,14 +567,18 @@ def next_default_slot_timestamp(slot: DefaultScheduleSlot) -> int:
     return int(next_default_slot_datetime_after(slot, now).timestamp())
 
 
-def get_next_default_slot_timestamps() -> list[tuple[DefaultScheduleSlot, int]]:
+def get_next_default_slot_timestamps(*, week_offset: int = 0) -> list[tuple[DefaultScheduleSlot, int]]:
     slots = normalize_default_slots()
 
     if not slots:
         return []
 
     default_tz = safe_zoneinfo(SCHEDULE_DEFAULT_TIMEZONE)
-    cursor = datetime.now(default_tz)
+    if week_offset not in {0, 1, 2}:
+        raise ValueError("Week offset must be 0, 1, or 2.")
+
+    # Shift in the schedule timezone so local start times survive DST changes.
+    cursor = datetime.now(default_tz) + timedelta(weeks=week_offset)
     rows: list[tuple[DefaultScheduleSlot, int]] = []
 
     # Respect SCHEDULE_DEFAULT_SLOTS exactly as written.

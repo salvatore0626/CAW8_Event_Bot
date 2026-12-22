@@ -738,6 +738,14 @@ def validate_landing_submission(submission: AttendSubmission) -> None:
         raise ValueError(f"{landing} records must use 0 combat deaths.")
 
 
+def reactivate_attending_user(conn, discord_id: str, timestamp: int) -> None:
+    # Use the attendance transaction so failed submissions cannot reactivate users.
+    conn.execute(
+        "UPDATE users SET status = 'Active', updated_at = ? WHERE discord_id = ? AND status = 'Retired'",
+        (timestamp, str(discord_id)),
+    )
+
+
 def submit_attendance(
     *,
     submission: AttendSubmission,
@@ -814,6 +822,7 @@ def submit_attendance(
                 ),
             )
 
+            reactivate_attending_user(conn, submission.discord_id, ts)
             return entry_id
 
         open_row = conn.execute(
@@ -873,6 +882,7 @@ def submit_attendance(
                 ),
             )
 
+            reactivate_attending_user(conn, submission.discord_id, ts)
             return entry_id
 
         entry_slot_index = next_entry_slot_index(submission.scheduled_op_id)
@@ -935,4 +945,6 @@ def submit_attendance(
             ),
         )
 
-        return int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
+        entry_id = int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
+        reactivate_attending_user(conn, submission.discord_id, ts)
+        return entry_id

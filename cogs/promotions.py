@@ -7,6 +7,7 @@ from services.admin_log_service import log_admin_action
 from services.permission_service import (
     require_admin_command,
     member_is_admin,
+    instructor_role_ids,
 )
 
 try:
@@ -96,7 +97,7 @@ def promotion_lock_key(
 def configured_role_ids() -> set[int]:
     ids: set[int] = set()
 
-    for value in (STAFF_ROLE, MISSION_EXECUTER_ROLE, INSTRUCTOR_ROLE):
+    for value in (STAFF_ROLE, MISSION_EXECUTER_ROLE, *instructor_role_ids()):
         try:
             role_id = int(value or 0)
         except (TypeError, ValueError):
@@ -814,16 +815,7 @@ class ConfirmPromotionButton(discord.ui.Button):
 
 
 class PromotionsCog(commands.Cog):
-    do_group = app_commands.Group(
-        name="do",
-        description="Administrative restrictions.",
-    )
 
-    do_not_group = app_commands.Group(
-        name="not",
-        description="Do-not administrative restrictions.",
-        parent=do_group,
-    )
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -959,14 +951,6 @@ class PromotionsCog(commands.Cog):
             ephemeral=True,
         )
 
-    @do_not_group.command(
-        name="promote",
-        description="Set the max rank a user may be promoted to.",
-    )
-    @app_commands.describe(
-        user="User to cap",
-        maxrank="Highest rank this user is allowed to reach",
-    )
     async def do_not_promote(
         self,
         interaction: discord.Interaction,
@@ -1007,7 +991,6 @@ class PromotionsCog(commands.Cog):
             ephemeral=True,
         )
 
-    @do_not_promote.autocomplete("maxrank")
     async def maxrank_autocomplete(
         self,
         interaction: discord.Interaction,
@@ -1018,11 +1001,6 @@ class PromotionsCog(commands.Cog):
             for rank in eligible_rank_choices(current)
         ]
 
-    @app_commands.command(
-        name="clearpromotecap",
-        description="Clear a user's do-not-promote max rank cap.",
-    )
-    @app_commands.describe(user="User to clear")
     async def clear_promotion_cap(
         self,
         interaction: discord.Interaction,

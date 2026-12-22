@@ -6,6 +6,7 @@ from discord.ext import commands
 from services.permission_service import (
     require_flight_lead_command,
     member_is_admin,
+    flight_lead_role_ids,
 )
 
 try:
@@ -60,7 +61,7 @@ ANSI_ORANGE = "\u001b[33m"
 def configured_role_ids() -> set[int]:
     role_ids: set[int] = set()
 
-    for value in [FLIGHT_LEAD_ROLE, STAFF_ROLE, MISSION_EXECUTER_ROLE]:
+    for value in [*flight_lead_role_ids(), STAFF_ROLE, MISSION_EXECUTER_ROLE]:
         try:
             if value:
                 role_ids.add(int(value))

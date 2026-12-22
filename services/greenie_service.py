@@ -785,6 +785,7 @@ def render_greenie_trend_graph_png(
     trend_points: list[GreenieTrendPoint],
     graph_label: str | None = None,
     rolling_window_size: int | None = None,
+    attempt_limit: int | None = None,
 ) -> bytes | None:
     if not trend_points:
         return None
@@ -807,27 +808,34 @@ def render_greenie_trend_graph_png(
     light_text = (75, 85, 99)
     line_color = (55, 65, 81)
 
+    min_attempt = min(point.attempt_number for point in trend_points)
     max_attempt = max(point.attempt_number for point in trend_points)
 
     def x_for_attempt(attempt_number: int) -> int:
-        if max_attempt <= 1:
+        if max_attempt <= min_attempt:
             return (plot_left + plot_right) // 2
-        return int(plot_left + ((attempt_number - 1) / (max_attempt - 1)) * (plot_right - plot_left))
+        return int(
+            plot_left
+            + ((attempt_number - min_attempt) / (max_attempt - min_attempt))
+            * (plot_right - plot_left)
+        )
 
     def y_for_gpa(gpa: float) -> int:
         safe_gpa = max(0.0, min(4.0, float(gpa)))
         return int(plot_bottom - (safe_gpa / 4.0) * (plot_bottom - plot_top))
 
     def attempt_tick_values() -> list[int]:
-        if max_attempt <= 10:
-            return list(range(1, max_attempt + 1))
+        visible_attempts = max_attempt - min_attempt + 1
+
+        if visible_attempts <= 10:
+            return list(range(min_attempt, max_attempt + 1))
 
         tick_values = {
-            1,
+            min_attempt,
             max_attempt,
-            max(1, round(max_attempt * 0.25)),
-            max(1, round(max_attempt * 0.50)),
-            max(1, round(max_attempt * 0.75)),
+            round(min_attempt + (max_attempt - min_attempt) * 0.25),
+            round(min_attempt + (max_attempt - min_attempt) * 0.50),
+            round(min_attempt + (max_attempt - min_attempt) * 0.75),
         }
         return sorted(tick_values)
 
@@ -870,7 +878,8 @@ def render_greenie_trend_graph_png(
     graph_label_text = clean_text(graph_label) or "Total"
     window_label = rolling_window_size or rolling_average_range()
     title = f"{player_name} {graph_label_text} GPA TREND"
-    subtitle = f"TRAILING {window_label} ATTEMPT AVERAGE"
+    shown_label = "ALL ATTEMPTS" if attempt_limit is None else f"LAST {attempt_limit} SHOWN"
+    subtitle = f"TRAILING {window_label} AVERAGE - {shown_label}"
     draw_text(pixels, width, height, plot_left, 20, title[:36], dark, scale=3)
     draw_text(pixels, width, height, plot_left, 43, subtitle[:58], light_text, scale=2)
     draw_text(pixels, width, height, 10, plot_top - 28, "GPA", light_text, scale=2)
@@ -957,6 +966,7 @@ def render_greenie_empty_graph_png(
     player_name: str,
     graph_label: str | None = None,
     rolling_window_size: int | None = None,
+    attempt_limit: int | None = None,
 ) -> bytes:
     width = 1000
     height = 520
@@ -968,7 +978,8 @@ def render_greenie_empty_graph_png(
     graph_label_text = clean_text(graph_label) or "Total"
     window_label = rolling_window_size or rolling_average_range()
     title = f"{player_name} {graph_label_text} GPA TREND"
-    subtitle = f"TRAILING {window_label} ATTEMPT AVERAGE"
+    shown_label = "ALL ATTEMPTS" if attempt_limit is None else f"LAST {attempt_limit} SHOWN"
+    subtitle = f"TRAILING {window_label} AVERAGE - {shown_label}"
 
     draw_rect(pixels, width, height, 72, 60, width - 210, height - 72, (250, 250, 250))
     draw_line(pixels, width, height, 72, 60, width - 210, 60, grid)
@@ -1010,6 +1021,7 @@ def build_greenie_gpa_graph_file(
     aircraft_filter: str | None = None,
     graph_label: str | None = None,
     caw8: bool = False,
+    attempt_limit: int | None = 50,
 ) -> discord.File | None:
     label = clean_text(graph_label)
 
@@ -1030,6 +1042,10 @@ def build_greenie_gpa_graph_file(
         window_multiplier=window_multiplier,
     )
 
+    if attempt_limit is not None:
+        safe_attempt_limit = max(1, int(attempt_limit))
+        trend_points = trend_points[-safe_attempt_limit:]
+
     player_name = "CAW8" if caw8 else resolve_greenie_player_name(str(discord_id), fallback_name)
 
     if trend_points:
@@ -1038,12 +1054,14 @@ def build_greenie_gpa_graph_file(
             trend_points=trend_points,
             graph_label=label,
             rolling_window_size=window_size,
+            attempt_limit=attempt_limit,
         )
     elif clean_text(aircraft_filter):
         png_bytes = render_greenie_empty_graph_png(
             player_name=player_name,
             graph_label=label,
             rolling_window_size=window_size,
+            attempt_limit=attempt_limit,
         )
     else:
         return None

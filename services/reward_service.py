@@ -463,20 +463,20 @@ def _auto_golden_wrench_candidates() -> list[AwardCandidate]:
 def _auto_safety_s_candidates() -> list[AwardCandidate]:
     """Award at 5, 10, 15... clean Arrested recoveries.
 
-    Only Arrested attendance from completed Normal ops participates. Other
-    landing types are ignored and neither advance nor reset the streak. Any
-    Arrested landing with one or more bolters resets it.
+    Only completed Normal ops participate. An FTR or a bolter resets the
+    streak even when the final landing was Vertical or Airfield. A clean
+    Vertical or Airfield recovery leaves the streak unchanged.
     """
     with get_connection() as conn:
         rows = conn.execute(
             """
             SELECT
-                MIN(a.entry_id) AS entry_id,
+                MIN(CASE WHEN a.landing_type = 'Arrested' THEN a.entry_id END) AS arrested_entry_id,
                 a.discord_id,
                 oe.event_id,
                 oe.scheduled_at,
-                MIN(NULLIF(TRIM(a.slot), '')) AS slot,
-                MIN(NULLIF(TRIM(a.aircraft), '')) AS aircraft,
+                MIN(CASE WHEN a.landing_type = 'Arrested' THEN NULLIF(TRIM(a.slot), '') END) AS slot,
+                MIN(CASE WHEN a.landing_type = 'Arrested' THEN NULLIF(TRIM(a.aircraft), '') END) AS aircraft,
                 MAX(COALESCE(a.bolters, 0)) AS bolters,
                 MAX(CASE WHEN a.landing_type = 'FTR' THEN 1 ELSE 0 END) AS has_ftr
             FROM attendance a
@@ -509,12 +509,15 @@ def _auto_safety_s_candidates() -> list[AwardCandidate]:
             streak = 0
             continue
 
+        if row["arrested_entry_id"] is None:
+            continue
+
         streak += 1
 
         if streak % 5 != 0:
             continue
 
-        entry_id = int(row["entry_id"])
+        entry_id = int(row["arrested_entry_id"])
         event_id = int(row["event_id"])
         candidates.append(
             AwardCandidate(
@@ -1043,7 +1046,8 @@ def recent_active_awards(
             SELECT
                 pa.*,
                 NULLIF(TRIM(u.display_name), '') AS player_name,
-                ot.name AS op_name
+                ot.name AS op_name,
+                oe.scheduled_at AS source_event_scheduled_at
             FROM player_awards pa
             LEFT JOIN users u
                 ON u.discord_id = pa.discord_id

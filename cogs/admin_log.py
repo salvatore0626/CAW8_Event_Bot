@@ -33,7 +33,16 @@ ANSI_PURPLE = "\u001b[35m"
 # change the viewer is trying to surface.
 NOISY_DIFF_KEYS = {"created_at", "updated_at", "logged_at"}
 
+LIVERY_ACTION_LABELS = {
+    "livery_slot_assigned": "MODEX assigned",
+    "livery_slot_moved": "MODEX moved",
+    "livery_slots_swapped": "MODEX swapped",
+    "livery_slot_replaced": "MODEX replaced",
+    "livery_slot_cleared": "MODEX cleared",
+}
+
 ACTION_TABLE_LABELS = {
+    "qual_record_edit": "Qual record edit",
     "record_add": "/recordedit add",
     "record_edit": "/recordedit edit",
     "record_delete": "/recordedit delete",
@@ -43,19 +52,23 @@ ACTION_TABLE_LABELS = {
     "promotion_override": "/promote",
     "event_cancelled": "scheduleview cancel",
     "event_uncancelled": "scheduleview un-cancel",
+    "event_opened": "/open",
+    "event_completed": "/complete",
     "fax_qualifications": "/fax qualifications",
     "fax_operation_reviews": "/fax op reviews",
     "fax_flight_lead_reviews": "/fax FL reviews",
     "fax_attendance": "/fax attendance",
     "fax_database": "/fax database",
+    **LIVERY_ACTION_LABELS,
 }
 
 FILTER_DEFINITIONS = (
     ("record_edits", "Record Edits", "All /recordedit add, edit, and delete entries"),
-    ("schedule", "Schedule Edits", "All /scheduleview cancel and un-cancel entries"),
+    ("schedule", "Schedule Edits", "Operation scheduling and lifecycle changes"),
     ("qualifications", "Qualifications", "Qualification and /requests audit entries"),
     ("fax", "Faxes", "All /fax audit entries"),
     ("promotions", "Promotions", "Promotion override entries"),
+    ("livery", "Liveries", "MODEX assignments, moves, swaps, replacements, and clears"),
 )
 FILTER_KEYS = tuple(key for key, _label, _description in FILTER_DEFINITIONS)
 
@@ -148,21 +161,34 @@ def format_action(action: str, *, width: int = 25) -> str:
 def command_label(row: AdminLogRecord) -> str:
     # Schedule rows share the same /scheduleview command payload, so the table
     # label needs the action suffix to distinguish cancel from un-cancel.
-    if row.action in {"event_cancelled", "event_uncancelled"}:
+    if row.action in LIVERY_ACTION_LABELS or row.action in {
+        "qual_record_edit",
+        "event_cancelled",
+        "event_uncancelled",
+        "event_opened",
+        "event_completed",
+    }:
         return ACTION_TABLE_LABELS[row.action]
     return extracted_command(row) or ACTION_TABLE_LABELS.get(row.action, row.action)
 
 
 def filter_key_for_action(action: str) -> str:
     value = str(action or "").strip().lower()
+    if value in LIVERY_ACTION_LABELS:
+        return "livery"
     if value in {"record_add", "record_edit", "record_delete"}:
         return "record_edits"
-    if value in {"event_cancelled", "event_uncancelled"} or value.startswith("schedule_"):
+    if value in {
+        "event_cancelled",
+        "event_uncancelled",
+        "event_opened",
+        "event_completed",
+    } or value.startswith("schedule_"):
         return "schedule"
     if value.startswith("fax_"):
         return "fax"
     if (
-        value in {"request_denied", "request_mia", "request_cancelled"}
+        value in {"qual_record_edit", "request_denied", "request_mia", "request_cancelled"}
         or value.startswith("requests_")
         or value.startswith("qualification_request_")
     ):
@@ -347,9 +373,84 @@ def record_action_changed_lines(row: AdminLogRecord) -> list[str]:
     return lines or ["No field-level differences found."]
 
 
+def lifecycle_action_changed_lines(row: AdminLogRecord) -> list[str]:
+    before = parse_json_dict(row.before_json)
+    after = parse_json_dict(row.after_json)
+    event_id = after.get("event_id", before.get("event_id"))
+    operation = after.get("operation", before.get("operation"))
+    before_status = before.get("status")
+    after_status = after.get("status")
+
+    if event_id is not None and operation:
+        operation_text = f"#{event_id} {operation}"
+    elif event_id is not None:
+        operation_text = f"#{event_id}"
+    else:
+        operation_text = str(operation or "Unknown")
+
+    lines = [f"Operation: {operation_text}"]
+
+    if before_status is not None or after_status is not None:
+        lines.append(
+            f"Status: {json_value(before_status)} → {json_value(after_status)}"
+        )
+
+    if "attendance_slots_created" in after:
+        lines.append(
+            "Attendance slots created: "
+            f"{json_value(after.get('attendance_slots_created'))}"
+        )
+
+    return lines
+
+
+def livery_slots_from_log(raw: str | None) -> dict[int, dict[str, Any]]:
+    payload = parse_json_dict(raw)
+    # Older logs stored swaps as lists, and clears/replacements wrapped the old slot.
+    slots = payload.get("slots", payload.get("value", [payload.get("record", payload)]))
+    return {slot["id"]: slot for slot in slots if isinstance(slot, dict) and "id" in slot}
+
+
+def livery_action_changed_lines(row: AdminLogRecord) -> list[str]:
+    before = livery_slots_from_log(row.before_json)
+    after = livery_slots_from_log(row.after_json)
+    lines: list[str] = []
+
+    def crew_text(slot: dict[str, Any], key: str) -> str:
+        member_id = slot.get(key)
+        if not member_id:
+            return "Unassigned"
+        name = slot.get("crew_names", {}).get(str(member_id))
+        if not name and member_id == row.user_discord_id:
+            name = row.user_display_name
+        return f"{json_value(name, limit=45)} ({member_id})" if name and name != member_id else str(member_id)
+
+    for slot_id in dict.fromkeys([*before, *after]):
+        old, new = before.get(slot_id, {}), after.get(slot_id, {})
+        slot = new or old
+        designation = slot.get("designation") or f"Squadron #{slot.get('squadron_id', '?')}"
+        changes = [
+            f"{role}: {crew_text(old, key)} → {crew_text(new, key)}"
+            for role, key in (("Pilot", "pilot_discord_id"), ("EWO/WSO/Gunner", "second_crew_discord_id"))
+            if old.get(key) != new.get(key)
+        ]
+        if changes:
+            if lines:
+                lines.append("")
+            lines.append(f"{designation} / {slot.get('airframe', '?')} / MODEX {slot.get('modex', '?')}")
+            lines.extend(changes)
+    return lines or ["No crew assignment differences were stored for this action."]
+
+
 def changed_lines(row: AdminLogRecord) -> list[str]:
     if row.action in {"record_add", "record_edit", "record_delete"}:
         return record_action_changed_lines(row)
+
+    if row.action in {"event_opened", "event_completed"}:
+        return lifecycle_action_changed_lines(row)
+
+    if row.action in LIVERY_ACTION_LABELS:
+        return livery_action_changed_lines(row)
 
     before = parse_json_dict(row.before_json)
     after = parse_json_dict(row.after_json)
@@ -563,7 +664,7 @@ class AdminLogView(PrivateTimeoutView):
         self.add_item(AdminLogFilterSelect(state, row=0))
         self.add_item(
             AdminLogPrevButton(
-                disabled=count <= 1 or state.selected_index <= 0,
+                disabled=count <= 1,
                 row=1,
             )
         )
@@ -582,7 +683,7 @@ class AdminLogView(PrivateTimeoutView):
         )
         self.add_item(
             AdminLogNextButton(
-                disabled=count <= 1 or state.selected_index >= count - 1,
+                disabled=count <= 1,
                 row=1,
             )
         )
@@ -614,7 +715,7 @@ class AdminLogView(PrivateTimeoutView):
 
 class AdminLogPrevButton(discord.ui.Button):
     def __init__(self, *, disabled: bool, row: int):
-        super().__init__(label="Prev", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
+        super().__init__(label="Up", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
 
     async def callback(self, interaction: discord.Interaction) -> None:
         assert isinstance(self.view, AdminLogView)
@@ -622,7 +723,7 @@ class AdminLogPrevButton(discord.ui.Button):
         if count <= 0:
             await interaction.response.defer()
             return
-        self.view.state.selected_index = max(0, self.view.state.selected_index - 1)
+        self.view.state.selected_index = (self.view.state.selected_index - 1) % count
         await self.view.refresh(interaction)
 
 
@@ -674,7 +775,7 @@ class AdminLogPageDownButton(discord.ui.Button):
 
 class AdminLogNextButton(discord.ui.Button):
     def __init__(self, *, disabled: bool, row: int):
-        super().__init__(label="Next", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
+        super().__init__(label="Down", style=discord.ButtonStyle.secondary, disabled=disabled, row=row)
 
     async def callback(self, interaction: discord.Interaction) -> None:
         assert isinstance(self.view, AdminLogView)
@@ -682,10 +783,7 @@ class AdminLogNextButton(discord.ui.Button):
         if count <= 0:
             await interaction.response.defer()
             return
-        self.view.state.selected_index = min(
-            count - 1,
-            self.view.state.selected_index + 1,
-        )
+        self.view.state.selected_index = (self.view.state.selected_index + 1) % count
         await self.view.refresh(interaction)
 
 

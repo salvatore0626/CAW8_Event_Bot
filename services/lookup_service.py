@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from database import get_connection
+from services.asvab_service import category_score_summary
 from services.wire_gpa_service import (
     gpa_scale_sentence,
     sql_gpa_score_expression,
@@ -63,6 +64,10 @@ class LookupSummary:
     flight_lead_reviews: list[FlightLeadReviewRecord]
 
     @property
+    def has_written_flight_lead_reviews(self) -> bool:
+        return any(clean_text(review.fl_remarks) for review in self.flight_lead_reviews)
+
+    @property
     def flight_lead_rating_text(self) -> str:
         count = max(0, int(self.flight_lead_rating_count))
         noun = "review" if count == 1 else "reviews"
@@ -78,6 +83,8 @@ class LookupSummary:
     wire_gpa_position: int | None
     survival_position: int | None
     recent_awards: list[dict[str, Any]]
+    asvab_score_percent: float | None = None
+    asvab_category_scores: list[dict[str, Any]] = field(default_factory=list)
 
 
 def clean_text(value: Any) -> str | None:
@@ -643,6 +650,35 @@ def lookup_position(rows: list[dict[str, Any]], discord_id: str) -> int | None:
     return None
 
 
+def latest_completed_asvab(discord_id: str) -> dict[str, Any] | None:
+    """Use the latest completed attempt; unfinished tests never replace a score."""
+    with get_connection() as conn:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'asvab_quiz_attempts'"
+        ).fetchone() is None:
+            return None
+        row = conn.execute(
+            """SELECT * FROM asvab_quiz_attempts
+               WHERE discord_id = ? AND status = 'Complete'
+               ORDER BY COALESCE(completed_at, updated_at, started_at) DESC, attempt_id DESC
+               LIMIT 1""", (str(discord_id),),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def asvab_field(summary: LookupSummary, *, bold_categories: bool = False) -> tuple[str, str]:
+    if summary.asvab_score_percent is None:
+        return "ASVAB", "Not Yet Taken"
+    return (
+        f"ASVAB {summary.asvab_score_percent:.1f}%",
+        "\n".join(
+            (f"**{row['category']}:**" if bold_categories else f"{row['category']}:")
+            + f" {float(row['percent']):.1f}%"
+            for row in summary.asvab_category_scores
+        ) or "Category scores unavailable.",
+    )
+
+
 def build_lookup_summary(
     *,
     discord_id: str,
@@ -684,6 +720,18 @@ def build_lookup_summary(
         if compact_text(row.get("op_name"))
     }
 
+    asvab_attempt = latest_completed_asvab(str(discord_id))
+    asvab_score = None
+    asvab_categories = []
+    if asvab_attempt is not None:
+        saved_score = asvab_attempt.get("score_percent")
+        total = safe_int(asvab_attempt.get("total_questions"))
+        asvab_score = (
+            float(saved_score) if saved_score is not None
+            else (safe_int(asvab_attempt.get("correct_count")) / total * 100.0 if total else 0.0)
+        )
+        asvab_categories = category_score_summary(asvab_attempt)
+
     return LookupSummary(
         discord_id=str(discord_id),
         display_name=display_name,
@@ -721,6 +769,8 @@ def build_lookup_summary(
             str(discord_id),
         ),
         recent_awards=recent_active_awards(str(discord_id), limit=5),
+        asvab_score_percent=asvab_score,
+        asvab_category_scores=asvab_categories,
     )
 
 
@@ -827,13 +877,17 @@ def build_lookup_export(
             else "Career Wire GPA: —"
         ),
         f"Career GPA Attempts: {summary.career_gpa_attempts}",
-        f"Flight lead rating: {summary.flight_lead_rating_text}",
+        *([f"Flight lead rating: {summary.flight_lead_rating_text}"]
+          if summary.has_written_flight_lead_reviews else []),
         (
             "Leaderboard Positions: "
             f"Attendance {summary.attendance_position or '—'} | "
             f"Wire GPA {summary.wire_gpa_position or '—'} | "
             f"Survival {summary.survival_position or '—'}"
         ),
+        "",
+        asvab_field(summary)[0],
+        asvab_field(summary)[1],
         "",
         "ACTIVE AWARD COUNTS",
         "-" * 78,
@@ -892,16 +946,6 @@ def build_lookup_export(
                 )
             )
 
-            notes = [
-                ("Op remarks", row.get("op_remarks")),
-                ("FL remarks", row.get("fl_remarks")),
-                ("Notes", row.get("note_remarks")),
-            ]
-
-            for label, value in notes:
-                if clean_text(value):
-                    lines.append(f"  {label}: {compact_text(value)}")
-
             event_id = row.get("event_id")
             if event_id is not None:
                 for award in awards_by_event.pop(int(event_id), []):
@@ -910,8 +954,6 @@ def build_lookup_export(
                         f"{manual_award_display_name(award.get('award_type'), award.get('details_json'))} "
                         f"| Source: {format_nullable(award.get('award_source'))}"
                     )
-                    if clean_text(award.get("notes")):
-                        lines.append(f"    Award notes: {compact_text(award.get('notes'))}")
     else:
         lines.append("No attendance records found for this Discord ID.")
 
@@ -934,8 +976,6 @@ def build_lookup_export(
                 f"Earned {timestamp_text(award.get('earned_at'))} | {event_label} | "
                 f"Source: {format_nullable(award.get('award_source'))}"
             )
-            if clean_text(award.get("notes")):
-                lines.append(f"  Notes: {compact_text(award.get('notes'))}")
 
     written_flight_lead_reviews = [
         (review, compact_text(review.fl_remarks))
@@ -943,19 +983,16 @@ def build_lookup_export(
         if compact_text(review.fl_remarks)
     ]
 
-    lines.extend(
-        [
-            "",
-            f"FLIGHT LEAD REVIEWS ({len(written_flight_lead_reviews)})",
-            "-" * 78,
-        ]
-    )
-
     if written_flight_lead_reviews:
+        lines.extend(
+            [
+                "",
+                f"FLIGHT LEAD REVIEWS ({len(written_flight_lead_reviews)})",
+                "-" * 78,
+            ]
+        )
         for review, review_text in written_flight_lead_reviews:
             lines.append(f"Review Entry #{review.entry_id}: {review_text}")
-    else:
-        lines.append("No written flight lead reviews found.")
 
     lines.extend(
         [
@@ -964,15 +1001,11 @@ def build_lookup_export(
             "-" * 78,
             (
                 "Career/summary statistics use completed Normal operations "
-                "with submitted or complete attendance rows."
+                "with submitted or complete attendance"
             ),
             (
-                gpa_scale_sentence()
-            ),
-            (
-                "Attendance export includes every stored attendance row for "
-                "the Discord ID, including legacy/manual rows and non-Normal "
-                "operation types when present."
+                "Wire GPA scale: 1-wire = 1.0, 2-wire = 3.0, 3-wire = 4.0, "
+                "4-wire = 2.0, each bolter = 0.0."
             ),
         ]
     )

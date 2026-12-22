@@ -35,11 +35,18 @@ PRIVATE_VIEW_TIMEOUT_SECONDS = 900
 # SERVER ROLE SETTINGS
 # =========================================================
 
-ADMIN_ROLE = 1514415305755983883
-MISSION_EXECUTER_ROLE = 1514415258352091317
-INSTRUCTOR_ROLE = 1515786621818245201
-FLIGHT_LEAD_ROLE = 1514415198767812748
-MISSION_QUALIFIED_ROLE = 1514415135186485248
+ADMIN_ROLE = 1076289411500740649
+MISSION_EXECUTER_ROLE = 1383607459507212398
+INSTRUCTOR_ROLE = [
+    947722008966332436, 1222435641703534693, 1192251957331640400
+]
+FLIGHT_LEAD_ROLE = [
+    1081041365145755778, 1233890837339836457
+]
+
+MISSION_QUALIFIED_ROLE = 849621346819375144
+
+RETIREMENT_DAYS = 365
 
 # =========================================================
 # RANK SETTINGS
@@ -50,59 +57,59 @@ MISSION_QUALIFIED_ROLE = 1514415135186485248
 RANK_ROLES = [
     {
         "rank": "Recruit",
-        "role_id": 1514674842350125128,
+        "role_id": 836942889464102923,
     },
     {
         "rank": "ENS",
-        "role_id": 1514674950902911048,
+        "role_id": 836942802252202035,
     },
     {
         "rank": "LTJG",
-        "role_id": 1514675012781740102,
+        "role_id": 836942626245967872,
     },
     {
         "rank": "LT",
-        "role_id": 1537501830328623224,
+        "role_id": 1012545396607828092,
     },
     {
         "rank": "LCDR",
-        "role_id": 1514675076773970072,
+        "role_id": 926974731872260166,
     },
     {
         "rank": "CDR",
-        "role_id": 1514675230851993825,
+        "role_id": 836942371677536277,
     },
     {
         "rank": "CAPT",
-        "role_id": 1514675302310346872,
+        "role_id": 901600978674020412,
     },
     {
         "rank": "ADM",
-        "role_id": 1514675710353080391,
+        "role_id": 1191246506880139425,
     },
     {
         "rank": "RADM",
-        "role_id": 1514675767932616736,
+        "role_id": 1301266387599233078,
     },
     {
         "rank": "XO",
-        "role_id": 1514675351530242239,
+        "role_id": 836942211294691328,
     },
     {
         "rank": "CO",
-        "role_id": 1514675402210017422,
+        "role_id": 836942025617178646,
     },
     {
         "rank": "DCAG",
-        "role_id": 1514675483202158804,
+        "role_id": 836941913088720906,
     },
     {
         "rank": "CAG",
-        "role_id": 1514675632993337396,
+        "role_id": 836943292830318602,
     },
     {
         "rank": "SECNAV",
-        "role_id": 1514676954970984661,
+        "role_id": 1459760252693254298,
     },
 ]
 
@@ -112,7 +119,6 @@ DEFAULT_RANK = "Recruit"
 # =========================================================
 # OPERATION TEMPLATE SETTINGS
 # =========================================================
-OP_TEMPLATE_REMARKS_PER_PAGE = 5
 
 OP_TYPES = [
     "Normal",
@@ -139,11 +145,7 @@ AIRCRAFT_OPTIONS = [
     {"name": "AV-8B", "max_seats": 1},
 ]
 
-# =========================================================
-# OPERATION LIFECYCLE
-# =========================================================
-
-OPERATION_LIFECYCLE_CHANNEL_ID = 1511787829338968206
+OP_TEMPLATE_REMARKS_PER_PAGE = 5
 
 # =========================================================
 # TIMEZONE OPTIONS
@@ -193,6 +195,7 @@ TIMEZONE_OPTIONS = [
 # =========================================================
 # REQUEST QUALIFICATION OPTIONS
 # =========================================================
+QUAL_REQUEST_PING_CHANNEL_ID = 975145475097378877
 
 REFERRAL_OPTIONS = [
     "Reddit",
@@ -201,6 +204,10 @@ REFERRAL_OPTIONS = [
     "Discord - Other",
     "A Friend",
 ]
+
+QUAL_STUDY_CHANNEL_ID = 1246627775226581075
+QUAL_STUDY_MESSAGE_ID = 1560432886597820456
+
 
 # Ordered availability times.
 # The order matters because end time must come AFTER start time.
@@ -231,7 +238,6 @@ TIME_OPTIONS = [
     ("11 PM", "23:00"),
 ]
 
-QUAL_REQUEST_PING_CHANNEL_ID = 1525320862708928563
 
 # =========================================================
 # INSTRUCTOR QUALIFICATION OPTIONS
@@ -253,19 +259,19 @@ PING_COOLDOWN_MINUTES = 15
 SCHEDULE_DEFAULT_TIMEZONE = "America/New_York"
 
 SCHEDULE_DEFAULT_SLOTS = [
-    {"label": "Saturday 2 PM ET", "weekday": 5, "hour": 14, "minute": 0},
-    {"label": "Saturday 4 PM ET", "weekday": 5, "hour": 16, "minute": 0},
-    {"label": "Sunday 2 PM ET", "weekday": 6, "hour": 14, "minute": 0},
-    {"label": "Sunday 4 PM ET", "weekday": 6, "hour": 16, "minute": 0},
+    {"label": "Saturday 1 PM ET", "weekday": 5, "hour": 13, "minute": 0},
+    {"label": "Saturday 5 PM ET", "weekday": 5, "hour": 16, "minute": 0},
+    {"label": "Sunday 1 PM ET", "weekday": 6, "hour": 13, "minute": 0},
+    {"label": "Sunday 5 PM ET", "weekday": 6, "hour": 16, "minute": 0},
     {"label": "Monday 2 PM ET", "weekday": 0, "hour": 14, "minute": 0},
     {"label": "Friday 8 PM ET", "weekday": 4, "hour": 20, "minute": 0},
 ]
 
 OP_EVENT_MEETING_VCS = [
-    1514318655406604340,
-    1511590911463653526,
-    1519845023238324306,
-    1519845066141728879,
+    1074068708160458844,
+    847943828405092373,
+    1081649017202679958,
+    1081649071774769232,
 ]
 
 SCHEDULE_EVENT_DURATION_HOURS = 2
@@ -312,7 +318,7 @@ PROMOTION_REQUIREMENTS = {
     },
 }
 
-PROMOTION_ANNOUNCEMENT_CHANNEL_ID = 1511787829338968206
+PROMOTION_ANNOUNCEMENT_CHANNEL_ID = 839850358352510986
 
 # Single promotion announcement.
 PROMOTION_SINGLE_TEMPLATE = (
@@ -342,14 +348,14 @@ PROMOTION_BATCH_LINE_TEMPLATE = (
 # with no user limit.
 
 OP_FLIGHT_VOICE_CHANNEL_IDS = [
-    1514318721877938286,  # First flight VC
-    1514318763774840852,  # Second flight VC
-    1514318793118318815,  # Third flight VC
-    1514318835136598076,  # Fourth flight VC
-    1514318925482033372,  # Fifth flight VC
-    1514318966892531713,  # Sixth flight VC
-    1517160821342339143,  # Seventh flight VC
-    1517160846680264814,  # Eighth flight VC
+    1383508219275771914,  # First flight VC
+    1324913235786465290,  # Second flight VC
+    1124764306752422019,  # Third flight VC
+    1492502038003716320,  # Fourth flight VC
+    1512697579115249664,  # Fifth flight VC
+    1515176861116796959,  # Sixth flight VC
+    1526709146718568468,  # Seventh flight VC
+    1526709197436092596,  # Eighth flight VC
 ]
 
 # Flight A starts at this frequency. Each following flight adds the increment.
@@ -360,6 +366,8 @@ OP_FLIGHT_FREQUENCY_INCREMENT = 5.0
 # Keep at least 1.0 to avoid rapid Discord channel rename bursts.
 OP_FLIGHT_VC_UPDATE_DELAY_SECONDS = 1.2
 
+OPERATION_LIFECYCLE_CHANNEL_ID = 1182870940640628736
+
 
 # =========================================================
 # SITUATION ROOM
@@ -367,7 +375,7 @@ OP_FLIGHT_VC_UPDATE_DELAY_SECONDS = 1.2
 SITUATION_ROOM_STATE_FILE = "data/situation_room_messages.json"
 
 # Text channel where the bot posts reservation and attendance status boards.
-SITUATION_ROOM_CHANNEL_ID = 1513972262582358087
+SITUATION_ROOM_CHANNEL_ID = 1526709628354953447
 
 # True: earliest upcoming op message is at the top of the channel.
 # False: earliest upcoming op message is at the bottom.
@@ -388,7 +396,7 @@ SITUATION_ROOM_REORDER_DELAY_SECONDS = 1.0
 # =========================================================
 
 # Text channel where the bot maintains the rolling leaderboard messages.
-LEADERBOARD_CHANNEL_ID = 1514334108225114234
+LEADERBOARD_CHANNEL_ID = 1388270359068803252
 
 # Rolling statistics use completed Normal operations whose scheduled date
 # falls within this many days.
@@ -411,6 +419,9 @@ LEADERBOARD_MIN_SURVIVAL_OPS = 10
 LEADERBOARD_TOP_LIMIT = 10
 LEADERBOARD_AWARD_LIST_LIMIT = 25
 LEADERBOARD_RECENT_HIGHLIGHT_DAYS = 7
+
+# Highlight awards/first-time attenders from the latest
+# completed Normal operation in purple.
 LEADERBOARD_RECENT_HIGHLIGHT_EVENT = True
 
 # Carrier sections are shown in this exact order. Change the list later if you
@@ -501,7 +512,7 @@ MANUAL_AWARDS = [
 # EW QUIZ
 # =========================================================
 
-EW_QUALIFIED_ROLE = 1518676620846694460
+EW_QUALIFIED_ROLE = 1188637010416631860
 EW_QUIZ_TIME_LIMIT_MINUTES = 25
 EW_QUIZ_JSON_PATH = "data/ew_quiz.json"
 
@@ -510,12 +521,12 @@ EW_QUIZ_JSON_PATH = "data/ew_quiz.json"
 TEST_COOLDOWN_HOURS = 24
 
 # Public congratulations channel for passing EW quiz.
-EW_RESULTS_CHANNEL = 1511787829338968206
+EW_RESULTS_CHANNEL = 839850358352510986
 
 # Optional NATOPS message jump button shown on failed/cooldown/incomplete messages.
 # Discord message links need both channel ID and message ID.
-NATOPS_CHANNEL_ID = 1519765122304704703
-NATOPS_MESSAGE_ID = 1537503199391383562
+NATOPS_CHANNEL_ID = 1246625082919489567
+NATOPS_MESSAGE_ID = 1246625435177979986
 
 # =========================================================
 # ASVAB QUIZ SETTINGS
@@ -530,7 +541,7 @@ ASVAB_JSON_PATH = "data/asvab_quiz.json"
 ASVAB_NUMBER_OF_QUESTIONS = 60
 ASVAB_TIME_LIMIT_MINUTES = 40
 
-ASVAB_RESULTS_CHANNEL = 1511787829338968206
+ASVAB_RESULTS_CHANNEL = 839850358352510986
 
 # =========================================================
 # FLIGHT LEAD REMINDERS
@@ -561,8 +572,8 @@ TRAINING_TOPICS = [
 TRAINING_DM_COOLDOWN_MINUTES = 2
 
 TRAINING_ROSTER_VOICE_CATEGORY_IDS = [
-    1519845023238324306,
-    1519845066141728879,
+    847943596082069544,
+    836959869495803935,
 ]
 
 # =========================================================
@@ -617,16 +628,18 @@ GREENIE_AIRFRAME_ORDER = [
 # Example: 5 means "trailing 5 attempt average."
 GREENIE_GPA_ROLLING_AVERAGE_RANGE = 5
 
-
 # =========================================================
 # WEEKLY SERVER REPORT
 # =========================================================
 
-# Number of complete report-day-to-report-day weeks shown on both graphs.
+# Number of complete weeks shown on the graphs.
 WEEKLY_REPORT_WEEKS_BACK = 8
 
-# ISO weekday: 1=Monday, 2=Tuesday, 3=Wednesday, ... 7=Sunday.
-# With 3, all report/chart buckets are Wednesday 00:00 -> Wednesday 00:00.
+# 1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday,
+# 5=Friday, 6=Saturday, 7=Sunday.
+#
+# You wanted the report sent at the END of Friday night /
+# START of Saturday, so use 6.
 WEEKLY_REPORT_DAY = 6
 
 # Airboss reads the NCIS database read-only.
@@ -635,8 +648,30 @@ WEEKLY_REPORT_NCIS_DATABASE_PATH = _resolve_bot_path(
     BASE_DIR.parent / "NCIS Database" / "caw8.db",
 )
 
-# Cached report JSON and PNG files.
+# Cached weekly report JSON/images.
 WEEKLY_REPORT_OUTPUT_DIR = _resolve_bot_path(
     "WEEKLY_REPORT_OUTPUT_DIR",
     BASE_DIR / "data" / "weekly_report",
 )
+
+# =========================================================
+# LIVERY WORK PRIORITY
+# =========================================================
+# Points per outstanding artwork change. Higher totals are higher priority.
+# First award of a tracked type = new_award; further awards = additional_award.
+LIVERY_PRIORITY_POINTS = {
+    "new_award": 2,
+    "additional_award": 1,
+    "rank_up": 5,
+    "name_change": 3,
+    "new_livery": 8,
+    "pilot_callsign_change": 3,
+    "ewo_callsign_change": 1,
+    "modex_change": 4
+}
+LIVERY_TRACKED_AWARD_TYPES = ["SAFETY_S", "GOLDEN_WRENCH"]
+
+# Admins always have access. Add artist role IDs here for livery admin access.
+LIVERY_ARTIST_ROLE_IDS = []
+
+LIVERY_MIN_RANK = "ENS"

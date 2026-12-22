@@ -6,7 +6,7 @@ import math
 import sqlite3
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -17,6 +17,7 @@ import discord
 from database import get_connection
 from services.permission_service import member_can_receive_weekly_report
 from services.wire_gpa_service import bolter_score, wire_score_map
+from services.qualification_record_service import slot_is_one_one, slot_flight_prefix
 
 try:
     from config import SCHEDULE_DEFAULT_TIMEZONE
@@ -108,6 +109,8 @@ class WeeklyReportSnapshot:
     unique_attendees: int
     average_gpa: float | None
     bolters: int
+    flight_lead_reviews: list[dict[str, Any]] = field(default_factory=list)
+    mission_remarks: list[dict[str, Any]] = field(default_factory=list)
 
 
 ANSI_REPORT_TITLE = "CAW 8 Weekly Server Report"
@@ -533,6 +536,135 @@ def ncis_week_values(period: WeekRange) -> dict[str, Any]:
         conn.close()
 
 
+
+def weekly_flight_lead_reviews(period: WeekRange) -> list[dict[str, Any]]:
+    """Low ratings from the same completed operations used by the weekly report."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT a.entry_id, a.scheduled_op_id, a.discord_id, a.slot,
+                   a.landing_type, a.flight_lead_rating, a.fl_remarks,
+                   COALESCE(NULLIF(TRIM(u.display_name), ''),
+                            NULLIF(TRIM(u.discord_username), ''),
+                            NULLIF(TRIM(a.user_name), ''), a.discord_id) AS player_name,
+                   COALESCE(ot.name, a.op_template_name, 'Unknown Op') AS op_name
+            FROM attendance a
+            JOIN op_events oe ON oe.event_id = a.scheduled_op_id
+            LEFT JOIN op_templates ot ON ot.id = oe.op_template_id
+            LEFT JOIN users u ON u.discord_id = a.discord_id
+            WHERE LOWER(oe.status) = 'complete'
+              AND oe.scheduled_at >= ? AND oe.scheduled_at < ?
+              AND a.status IN ('submitted', 'complete')
+              AND a.discord_id IS NOT NULL
+            ORDER BY oe.scheduled_at, a.entry_id
+            """,
+            (period.start_ts, period.end_ts),
+        ).fetchall()
+
+    leaders = {}
+    for row in rows:
+        prefix = slot_flight_prefix(row["slot"])
+        if (not prefix or not slot_is_one_one(row["slot"])
+                or row["landing_type"] not in {"Arrested", "Airfield", "Vertical", "FTR"}):
+            continue
+        key = (int(row["scheduled_op_id"]), prefix)
+        if key not in leaders or int(row["entry_id"]) < int(leaders[key]["entry_id"]):
+            leaders[key] = row
+
+    reviews = []
+    for row in rows:
+        rating = row["flight_lead_rating"]
+        if rating is None or not 1 <= int(rating) < 4:
+            continue
+        prefix = slot_flight_prefix(row["slot"])
+        leader = leaders.get((int(row["scheduled_op_id"]), prefix))
+        if leader is None or str(leader["discord_id"]) == str(row["discord_id"]):
+            continue
+        reviews.append({
+            "leader_id": str(leader["discord_id"]),
+            "leader_name": clean_text(leader["player_name"]) or "Unknown Leader",
+            "reviewer_name": clean_text(row["player_name"]) or "Unknown Reviewer",
+            "rating": int(rating),
+            "remarks": clean_text(row["fl_remarks"]) or "No remark provided.",
+            "op_name": clean_text(row["op_name"]),
+            "event_id": int(row["scheduled_op_id"]),
+        })
+    return sorted(reviews, key=lambda r: (r["leader_name"].casefold(), r["leader_id"]))
+
+
+def flight_lead_review_lines(reviews: list[dict[str, Any]]) -> list[str]:
+    if not reviews:
+        return ["No flight lead reviews below 4 stars this week."]
+    lines = []
+    current_leader = None
+    for review in reviews:
+        # Keep stored remarks/names from closing the report's code block.
+        def text(value):
+            return str(value).replace("```", "[backticks]").replace("\r", "")
+        if review["leader_id"] != current_leader:
+            if lines:
+                lines.append("")
+            lines.append(text(review["leader_name"]))
+            current_leader = review["leader_id"]
+        lines.append(f"  {review['rating']}/5 — {text(review['reviewer_name'])} — {text(review['op_name'])} #{review['event_id']}")
+        lines.extend("    " + line for line in text(review["remarks"]).split("\n"))
+    return lines
+
+
+
+def weekly_mission_remarks(period: WeekRange) -> list[dict[str, Any]]:
+    """Operation remarks labeled with server display names, with username fallback."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT oe.event_id, oe.scheduled_at,
+                   COALESCE(ot.name, a.op_template_name, 'Unknown Op') AS op_name,
+                   COALESCE(NULLIF(TRIM(u.display_name), ''),
+                            NULLIF(TRIM(u.discord_username), ''),
+                            NULLIF(TRIM(a.user_name), ''),
+                            NULLIF(TRIM(a.discord_id), ''), 'Unknown User') AS username,
+                   a.op_remarks
+            FROM attendance a
+            JOIN op_events oe ON oe.event_id = a.scheduled_op_id
+            LEFT JOIN op_templates ot ON ot.id = oe.op_template_id
+            LEFT JOIN users u ON u.discord_id = a.discord_id
+            WHERE LOWER(oe.status) = 'complete'
+              AND oe.scheduled_at >= ? AND oe.scheduled_at < ?
+              AND a.status IN ('submitted', 'complete')
+              AND NULLIF(TRIM(a.op_remarks), '') IS NOT NULL
+            ORDER BY oe.scheduled_at, oe.event_id, username COLLATE NOCASE, a.entry_id
+            """,
+            (period.start_ts, period.end_ts),
+        ).fetchall()
+    return [
+        {
+            "event_id": int(row["event_id"]),
+            "op_name": clean_text(row["op_name"]),
+            "username": clean_text(row["username"]),
+            "remarks": clean_text(row["op_remarks"]),
+        }
+        for row in rows if clean_text(row["op_remarks"])
+    ]
+
+
+def mission_remark_lines(remarks: list[dict[str, Any]]) -> list[str]:
+    if not remarks:
+        return ["No mission remarks this week."]
+    lines = []
+    current_event = None
+    def text(value):
+        return str(value).replace("```", "[backticks]").replace("\r", "")
+    for remark in remarks:
+        if remark["event_id"] != current_event:
+            if lines:
+                lines.append("")
+            lines.append(f"{text(remark['op_name'])} #{remark['event_id']}")
+            current_event = remark["event_id"]
+        lines.append(f"  {text(remark['username'])}:")
+        lines.extend("    " + line for line in text(remark["remarks"]).split("\n"))
+    return lines
+
+
 def build_snapshot(period: WeekRange | None = None) -> WeeklyReportSnapshot:
     period = period or latest_completed_week()
     airboss = airboss_week_values(period)
@@ -556,6 +688,8 @@ def build_snapshot(period: WeekRange | None = None) -> WeeklyReportSnapshot:
         unique_attendees=airboss["unique_attendees"],
         average_gpa=airboss["average_gpa"],
         bolters=airboss["bolters"],
+        flight_lead_reviews=weekly_flight_lead_reviews(period),
+        mission_remarks=weekly_mission_remarks(period),
     )
 
 
@@ -605,6 +739,8 @@ def snapshot_to_dict(snapshot: WeeklyReportSnapshot) -> dict[str, Any]:
         "unique_attendees": snapshot.unique_attendees,
         "average_gpa": snapshot.average_gpa,
         "bolters": snapshot.bolters,
+        "flight_lead_reviews": snapshot.flight_lead_reviews,
+        "mission_remarks": snapshot.mission_remarks,
     }
 
 
@@ -636,6 +772,8 @@ def snapshot_from_dict(data: dict[str, Any]) -> WeeklyReportSnapshot:
         unique_attendees=int(data.get("unique_attendees", 0)),
         average_gpa=(float(data["average_gpa"]) if data.get("average_gpa") is not None else None),
         bolters=int(data.get("bolters", 0)),
+        flight_lead_reviews=list(data.get("flight_lead_reviews", [])),
+        mission_remarks=list(data.get("mission_remarks", [])),
     )
 
 
@@ -705,9 +843,40 @@ def format_report_message(
             "```text",
             *operations_block,
             "```",
+            "**FLIGHT LEAD REVIEWS**",
+            "```text",
+            *flight_lead_review_lines(snapshot.flight_lead_reviews),
+            "```",
+            "**MISSION REMARKS**",
+            "```text",
+            *mission_remark_lines(snapshot.mission_remarks),
+            "```",
             f"-# ↑ higher • ↓ lower • → unchanged vs previous week • {configured_weeks_back()}-week trends attached • Weeks grouped {weekday} → {weekday}",
         ]
     )
+
+
+
+def format_report_messages(snapshot, previous_snapshot=None) -> list[str]:
+    """Keep complete reviews and balanced code blocks within Discord's limit."""
+    content = format_report_message(snapshot, previous_snapshot)
+    messages = []
+    current = ""
+    code_open = False
+    limit = 1900
+    for line in content.split("\n"):
+        parts = [line[i:i + 1700] for i in range(0, len(line), 1700)] or [""]
+        for part in parts:
+            addition = part + "\n"
+            if len(current) + len(addition) + (4 if code_open else 0) > limit:
+                messages.append((current + ("```" if code_open else "")).rstrip())
+                current = "```text\n" if code_open else ""
+            current += addition
+            if part.startswith("```"):
+                code_open = not code_open
+    if current:
+        messages.append(current.rstrip())
+    return messages
 
 
 def _smooth_curve(values: list[float], samples_per_segment: int = 24) -> tuple[list[float], list[float]]:
@@ -1014,6 +1183,8 @@ def load_cached_snapshot() -> WeeklyReportSnapshot | None:
         return None
     try:
         data = json.loads(assets.manifest_path.read_text(encoding="utf-8"))
+        if not {"flight_lead_reviews", "mission_remarks"}.issubset(data["snapshot"]):
+            return None
         return snapshot_from_dict(data["snapshot"])
     except Exception:
         return None
@@ -1106,10 +1277,12 @@ async def send_weekly_report_dm(
                 snapshot, assets = await asyncio.to_thread(ensure_cached_report)
 
         previous_snapshot = load_cached_previous_snapshot()
-        await target.send(
-            content=format_report_message(snapshot, previous_snapshot),
-            files=_discord_files(assets),
-        )
+        for index, content in enumerate(format_report_messages(snapshot, previous_snapshot)):
+            await target.send(
+                content=content,
+                files=_discord_files(assets) if index == 0 else [],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
         return True
     except (discord.Forbidden, discord.HTTPException):
         return False

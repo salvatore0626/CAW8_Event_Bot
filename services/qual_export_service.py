@@ -299,6 +299,12 @@ def qual_attempt_rows() -> list[dict[str, Any]]:
             }
         )
 
+    # Number each member's attempts chronologically above, then present all
+    # members together with the newest attempt first. ID breaks date ties.
+    result.sort(
+        key=lambda row: (row["created_at"] or 0, row["id"] or 0),
+        reverse=True,
+    )
     return result
 
 
@@ -919,6 +925,7 @@ def flight_lead_review_rows() -> list[dict[str, Any]]:
                 a.discord_id,
                 a.user_name,
                 a.slot,
+                a.landing_type,
                 a.flight_lead_rating,
                 a.fl_remarks,
                 {user_columns}
@@ -933,6 +940,9 @@ def flight_lead_review_rows() -> list[dict[str, Any]]:
     leader_by_flight: dict[tuple[int, str], dict[str, Any]] = {}
 
     for row in rows:
+        # A passenger associated with 1-1 is a reviewer, not the flight leader.
+        if row["landing_type"] not in {"Arrested", "Airfield", "Vertical", "FTR"}:
+            continue
         event_id = int_or_none(row["scheduled_op_id"])
         prefix = slot_flight_prefix_export(row["slot"])
 

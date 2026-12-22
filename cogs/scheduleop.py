@@ -244,14 +244,20 @@ def build_template_summary(template: OpTemplateSummary) -> str:
     )
 
 
+
+def schedule_week_label(week_offset: int) -> str:
+    return {0: "This Week", 1: "+1 Week", 2: "+2 Weeks"}[week_offset]
+
+
 def build_default_confirm_embed(
     template: OpTemplateSummary,
     timezone_name: str,
     selected_channel_id: int,
+    week_offset: int = 0,
 ) -> discord.Embed:
     slot_rows = []
 
-    for slot, timestamp in get_next_default_slot_timestamps():
+    for slot, timestamp in get_next_default_slot_timestamps(week_offset=week_offset):
         slot_rows.append(
             f"- **{slot.label}:** {format_timestamp_local(timestamp, timezone_name)}"
         )
@@ -263,6 +269,7 @@ def build_default_confirm_embed(
         description=(
             f"{build_template_summary(template)}\n"
             f"**Discord Event Channel:** {channel_text}\n\n"
+            f"**Week:** {schedule_week_label(week_offset)}\n\n"
             "**This will create one scheduled event for each default slot:**\n"
             + "\n".join(slot_rows)
         ),
@@ -326,6 +333,7 @@ class DefaultScheduleConfirmView(discord.ui.View):
         timezone_name: str,
         selected_channel_id: int,
         guild: discord.Guild | None,
+        week_offset: int = 0,
     ):
         super().__init__(timeout=900)
         self.owner_id = owner_id
@@ -333,11 +341,13 @@ class DefaultScheduleConfirmView(discord.ui.View):
         self.timezone_name = timezone_name
         self.selected_channel_id = selected_channel_id
         self.guild = guild
+        self.week_offset = week_offset
         self.schedule_in_progress = False
 
         self.add_item(MeetVcSelect(selected_channel_id, row=0, guild=guild))
-        self.add_item(ConfirmDefaultScheduleButton(row=1))
-        self.add_item(CancelScheduleButton(row=1))
+        self.add_item(ScheduleWeekSelect(week_offset))
+        self.add_item(ConfirmDefaultScheduleButton(row=2))
+        self.add_item(CancelScheduleButton(row=2))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -362,6 +372,42 @@ class DefaultScheduleConfirmView(discord.ui.View):
             return False
 
         return True
+
+
+class ScheduleWeekSelect(discord.ui.Select):
+    def __init__(self, week_offset: int):
+        super().__init__(
+            placeholder="Schedule Week",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=schedule_week_label(offset),
+                    value=str(offset),
+                    default=offset == week_offset,
+                )
+                for offset in range(3)
+            ],
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        assert isinstance(self.view, DefaultScheduleConfirmView)
+        view = self.view
+        week_offset = int(self.values[0])
+        await interaction.response.edit_message(
+            embed=build_default_confirm_embed(
+                view.template, view.timezone_name, view.selected_channel_id, week_offset,
+            ),
+            view=DefaultScheduleConfirmView(
+                owner_id=view.owner_id,
+                template=view.template,
+                timezone_name=view.timezone_name,
+                selected_channel_id=view.selected_channel_id,
+                guild=interaction.guild,
+                week_offset=week_offset,
+            ),
+        )
 
 
 class MeetVcSelect(discord.ui.Select):
@@ -411,6 +457,7 @@ class MeetVcSelect(discord.ui.Select):
                     self.view.template,
                     self.view.timezone_name,
                     self.view.selected_channel_id,
+                    self.view.week_offset,
                 ),
                 view=DefaultScheduleConfirmView(
                     owner_id=self.view.owner_id,
@@ -418,6 +465,7 @@ class MeetVcSelect(discord.ui.Select):
                     timezone_name=self.view.timezone_name,
                     selected_channel_id=self.view.selected_channel_id,
                     guild=interaction.guild,
+                    week_offset=self.view.week_offset,
                 ),
             )
             return
@@ -472,7 +520,7 @@ class ConfirmDefaultScheduleButton(discord.ui.Button):
         series_id = new_schedule_series_id()
 
         try:
-            for _slot, scheduled_at in get_next_default_slot_timestamps():
+            for _slot, scheduled_at in get_next_default_slot_timestamps(week_offset=self.view.week_offset):
                 server_event = await create_discord_server_event(
                     guild=interaction.guild,
                     template=self.view.template,

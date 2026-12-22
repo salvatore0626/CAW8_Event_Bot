@@ -17,23 +17,9 @@ from services.reward_service import (
     reconcile_rewards_and_refresh_leaderboard_now,
     revoke_manual_award,
 )
-from services.permission_service import member_is_admin
+from services.permission_service import require_admin_command
 
 
-try:
-    from config import MISSION_EXECUTER_ROLE
-except ImportError:
-    MISSION_EXECUTER_ROLE = 0
-
-try:
-    from config import MISSION_EXECUTER_ROLES
-except ImportError:
-    MISSION_EXECUTER_ROLES = []
-
-try:
-    from config import STAFF_ROLE
-except ImportError:
-    STAFF_ROLE = 0
 
 
 AUTO_AWARD_REQUIREMENTS = [
@@ -58,41 +44,6 @@ def clean_text(value: Any) -> str | None:
 
     text = str(value).strip()
     return text or None
-
-
-def configured_award_staff_role_ids() -> set[int]:
-    role_ids: set[int] = set()
-
-    for raw_value in [STAFF_ROLE, MISSION_EXECUTER_ROLE]:
-        try:
-            if raw_value:
-                role_ids.add(int(raw_value))
-        except (TypeError, ValueError):
-            pass
-
-    for raw_value in MISSION_EXECUTER_ROLES or []:
-        try:
-            if raw_value:
-                role_ids.add(int(raw_value))
-        except (TypeError, ValueError):
-            pass
-
-    return role_ids
-
-
-def can_manage_awards(member: discord.abc.User) -> bool:
-    role_ids = configured_award_staff_role_ids()
-
-    if not role_ids:
-        return True
-
-    if not isinstance(member, discord.Member):
-        return False
-
-    if member_is_admin(member):
-        return True
-
-    return any(role.id in role_ids for role in member.roles)
 
 
 def parse_award_id(value: str | int) -> int | None:
@@ -257,34 +208,9 @@ async def active_manual_award_autocomplete(
 
 
 class RewardsCog(commands.Cog):
-    award = app_commands.Group(
-        name="award",
-        description="Manage player decorations and award calculations.",
-    )
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-
-    @app_commands.command(
-        name="awards",
-        description="View award requirements, configured manual awards, and a user's awards.",
-    )
-    @app_commands.guild_only()
-    @app_commands.describe(
-        user="Optional user to inspect. If omitted, this shows your awards.",
-    )
-    async def awards(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member | None = None,
-    ):
-        target = user or interaction.user
-        awards = active_awards_for_player(str(target.id), limit=100)
-
-        await interaction.response.send_message(
-            embed=build_awards_embed(target, awards),
-            ephemeral=True,
-        )
 
     @app_commands.command(
         name="giveaward",
@@ -309,11 +235,7 @@ class RewardsCog(commands.Cog):
         op: str,
         reason: str,
     ):
-        if not can_manage_awards(interaction.user):
-            await interaction.response.send_message(
-                "You need Staff or Mission Executer access to grant manual awards.",
-                ephemeral=True,
-            )
+        if not await require_admin_command(interaction):
             return
 
         event_id = parse_award_id(op)
@@ -358,27 +280,13 @@ class RewardsCog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(
-        name="revokeaward",
-        description="Revoke one active manual award from a user.",
-    )
-    @app_commands.guild_only()
-    @app_commands.describe(
-        user="Player whose manual award should be revoked.",
-        award="Active manual award ID/name from the selected user.",
-    )
-    @app_commands.autocomplete(award=active_manual_award_autocomplete)
     async def revokeaward(
         self,
         interaction: discord.Interaction,
         user: discord.Member,
         award: str,
     ):
-        if not can_manage_awards(interaction.user):
-            await interaction.response.send_message(
-                "You need Staff or Mission Executer access to revoke manual awards.",
-                ephemeral=True,
-            )
+        if not await require_admin_command(interaction):
             return
 
         award_id = parse_award_id(award)
@@ -431,17 +339,8 @@ class RewardsCog(commands.Cog):
 
 
 
-    @award.command(
-        name="recalculate",
-        description="Recalculate automatic awards and refresh the leaderboard.",
-    )
-    @app_commands.guild_only()
     async def recalculate(self, interaction: discord.Interaction):
-        if not can_manage_awards(interaction.user):
-            await interaction.response.send_message(
-                "You need Staff or Mission Executer access to recalculate awards.",
-                ephemeral=True,
-            )
+        if not await require_admin_command(interaction):
             return
 
         await interaction.response.defer(ephemeral=True)

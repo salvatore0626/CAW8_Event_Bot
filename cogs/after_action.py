@@ -20,6 +20,7 @@ from services.after_action_report_service import (
 from services.permission_service import (
     require_mission_qualified_command,
 )
+from cogs.op_replay import add_report_replay_buttons
 from services.user_settings_service import get_user_settings, safe_timezone_name
 
 
@@ -226,6 +227,7 @@ class EventSelect(discord.ui.Select):
             await interaction.edit_original_response(
                 embed=report_embed(report, self.view.timezone_name),
                 view=AfterActionReportView(
+                    member=interaction.user,
                     owner_id=self.view.owner_id,
                     events=self.view.events,
                     selected_index=selected_index,
@@ -331,6 +333,7 @@ class AfterActionReportView(discord.ui.View):
         events: list[AfterActionEvent],
         selected_index: int,
         timezone_name: str = "America/Chicago",
+        member: discord.Member | None = None,
     ):
         super().__init__(timeout=900)
         self.owner_id = int(owner_id)
@@ -343,6 +346,25 @@ class AfterActionReportView(discord.ui.View):
         self.add_item(PrevReportButton(disabled=disabled))
         self.add_item(QuitButton())
         self.add_item(NextReportButton(disabled=disabled))
+        if events:
+            event = events[selected_index]
+            add_report_replay_buttons(self, member, event.event_id, event.op_name)
+
+    async def refresh_replay_report(self, interaction: discord.Interaction):
+        event = self.events[self.selected_index]
+        report = get_after_action_report(event.event_id)
+        if report is None:
+            return
+        await interaction.edit_original_response(
+            embed=report_embed(report, self.timezone_name),
+            view=AfterActionReportView(
+                owner_id=self.owner_id,
+                events=self.events,
+                selected_index=self.selected_index,
+                timezone_name=self.timezone_name,
+                member=interaction.user,
+            ),
+        )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -426,6 +448,7 @@ class AfterActionReportView(discord.ui.View):
             await interaction.edit_original_response(
                 embed=report_embed(report, self.timezone_name),
                 view=AfterActionReportView(
+                    member=interaction.user,
                     owner_id=self.owner_id,
                     events=self.events,
                     selected_index=self.selected_index,
@@ -509,6 +532,7 @@ async def report(
             await interaction.followup.send(
                 embed=report_embed(report_data, timezone_name),
                 view=AfterActionReportView(
+                    member=interaction.user,
                     owner_id=interaction.user.id,
                     events=events,
                     selected_index=selected_index,

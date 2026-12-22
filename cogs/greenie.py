@@ -40,6 +40,54 @@ def greenie_caw8_enabled(value: str | None) -> bool:
     return str(value or "no").strip().casefold() in {"yes", "y", "true", "1", "on"}
 
 
+GREENIE_ATTEMPT_LIMIT_OPTIONS = (25, 50, 100, 150)
+DEFAULT_GREENIE_ATTEMPT_LIMIT = 50
+
+
+class GreenieAttemptLimitSelect(discord.ui.Select):
+    """Choose how many of the latest attempts are visible on the graph."""
+
+    def __init__(self, selected_limit: int | None):
+        options = [
+            discord.SelectOption(
+                label=f"Last {limit} Attempts",
+                value=str(limit),
+                default=selected_limit == limit,
+            )
+            for limit in GREENIE_ATTEMPT_LIMIT_OPTIONS
+        ]
+        options.append(
+            discord.SelectOption(
+                label="All Attempts",
+                value="all",
+                default=selected_limit is None,
+            )
+        )
+
+        super().__init__(
+            placeholder="Attempts shown",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view = self.view
+
+        if not isinstance(view, GreenieGraphView):
+            await interaction.response.send_message(
+                "That Greenie graph control is no longer available.",
+                ephemeral=True,
+            )
+            return
+
+        selected = self.values[0]
+        view.attempt_limit = None if selected == "all" else int(selected)
+        view._add_graph_controls()
+        await view.show_current_page(interaction)
+
+
 def configured_cag_dcag_role_ids() -> set[int]:
     """Read CAG/DCAG role IDs from config.RANK_ROLES."""
     role_ids: set[int] = set()
@@ -112,9 +160,9 @@ class GreenieGraphPageButton(discord.ui.Button):
 class GreenieGraphView(discord.ui.View):
     """Direct-jump buttons for the /greenie total graph and airframe graphs."""
 
-    # Discord allows five action rows with five buttons per row. Row 0 is kept
-    # for the Total page. Airframes are then grouped 1-5, 6-10, 11-15, etc.
-    MAX_AIRFRAME_BUTTONS = 20
+    # Row 0 holds the attempt-limit selector. The remaining four rows can hold
+    # as many as 20 direct-jump graph buttons, including Total.
+    MAX_GRAPH_PAGE_BUTTONS = 20
 
     def __init__(
         self,
@@ -124,6 +172,7 @@ class GreenieGraphView(discord.ui.View):
         target_display_name: str | None,
         base_embed: discord.Embed,
         caw8: bool = False,
+        attempt_limit: int | None = DEFAULT_GREENIE_ATTEMPT_LIMIT,
     ):
         super().__init__(timeout=300)
         self.requester_id = int(requester_id)
@@ -131,34 +180,24 @@ class GreenieGraphView(discord.ui.View):
         self.target_display_name = target_display_name
         self.base_embed = base_embed
         self.caw8 = bool(caw8)
+        self.attempt_limit = attempt_limit
         self.pages = greenie_graph_pages()
         self.current_index = 0
-        self._add_graph_page_buttons()
+        self._add_graph_controls()
 
-    def _add_graph_page_buttons(self) -> None:
+    def _add_graph_controls(self) -> None:
         self.clear_items()
+        self.add_item(GreenieAttemptLimitSelect(self.attempt_limit))
 
         if not self.pages:
             return
 
-        # Keep Total separate so the aircraft rows are easy to scan.
-        self.add_item(
-            GreenieGraphPageButton(
-                page_index=0,
-                label=self.pages[0].label,
-                row=0,
-            )
-        )
-
-        # Page 0 is Total. Pages 1+ are airframes in GREENIE_AIRFRAME_ORDER.
-        for aircraft_index, page in enumerate(
-            self.pages[1:self.MAX_AIRFRAME_BUTTONS + 1]
-        ):
+        for page_index, page in enumerate(self.pages[:self.MAX_GRAPH_PAGE_BUTTONS]):
             self.add_item(
                 GreenieGraphPageButton(
-                    page_index=aircraft_index + 1,
+                    page_index=page_index,
                     label=page.label,
-                    row=1 + (aircraft_index // 5),
+                    row=1 + (page_index // 5),
                 )
             )
 
@@ -182,6 +221,7 @@ class GreenieGraphView(discord.ui.View):
             aircraft_filter=page.aircraft_filter,
             graph_label=page.label,
             caw8=self.caw8,
+            attempt_limit=self.attempt_limit,
         )
 
         if graph_file is None:
@@ -206,6 +246,25 @@ class GreenieCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.greenie_menu = app_commands.ContextMenu(
+            name="Greenie",
+            callback=self.greenie_context_menu,
+        )
+
+    async def cog_load(self):
+        self.bot.tree.add_command(self.greenie_menu)
+
+    async def cog_unload(self):
+        self.bot.tree.remove_command(self.greenie_menu.name, type=self.greenie_menu.type)
+
+    @app_commands.guild_only()
+    async def greenie_context_menu(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+    ):
+        # A member context menu shows this member's board privately.
+        await self.greenie.callback(self, interaction, user, "no", "hidden")
 
     @app_commands.command(
         name="greenie",
@@ -276,6 +335,7 @@ class GreenieCog(commands.Cog):
                 aircraft_filter=first_page.aircraft_filter,
                 graph_label=first_page.label,
                 caw8=caw8_mode,
+                attempt_limit=DEFAULT_GREENIE_ATTEMPT_LIMIT,
             )
 
             if graph_file is not None:
@@ -286,6 +346,7 @@ class GreenieCog(commands.Cog):
                     target_display_name=target_display_name,
                     base_embed=embed,
                     caw8=caw8_mode,
+                    attempt_limit=DEFAULT_GREENIE_ATTEMPT_LIMIT,
                 )
         except Exception:
             # Do not fail the whole /greenie command if the graph has a problem.

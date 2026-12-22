@@ -208,7 +208,7 @@ class LeaderboardDraft:
     start_date: date = field(default_factory=default_start_date)
     end_date: date = field(default_factory=today_utc_date)
     length: int = 25
-    min_wires: int = 8
+    min_attends: int = 8
 
     def is_ready(self) -> bool:
         return bool(
@@ -219,7 +219,7 @@ class LeaderboardDraft:
             and self.start_date
             and self.end_date
             and self.length > 0
-            and self.min_wires >= 0
+            and self.min_attends >= 0
             and self.start_date <= self.end_date
         )
 
@@ -250,7 +250,7 @@ def wizard_status_block(draft: LeaderboardDraft) -> str:
         ansi_status("Start Date", date_label(draft.start_date, is_start=True), True),
         ansi_status("End Date", date_label(draft.end_date, is_end=True), draft.start_date <= draft.end_date),
         ansi_status("Leaderboard Length", str(draft.length), draft.length > 0),
-        ansi_status("Min Wires", str(draft.min_wires), draft.min_wires >= 0),
+        ansi_status("Min Attends", str(draft.min_attends), draft.min_attends >= 0),
     ]
     return "```ansi\n" + "\n".join(lines) + "\n```"
 
@@ -261,7 +261,7 @@ def build_wizard_embed(draft: LeaderboardDraft) -> discord.Embed:
         description=(
             wizard_status_block(draft)
             + "\nUse the dropdowns below, then press **Create**.\n"
-            + "Settings are optional. Defaults are all time through now, length 25, min wires 8."
+            + "Settings are optional. Defaults are all time through now, length 25, min attends 8. Each op counts once within the selected dates and event types."
         ),
     )
     embed.set_footer(text="Public Show leaderboards use a gold/yellow sidebar.")
@@ -364,6 +364,20 @@ def build_leaderboard_rows(
         event_types=draft.event_types,
     )
 
+    # Count each completed event once per player, even when multiple attendance
+    # records or landing attempts exist. Apply the same eligibility rule before
+    # metric aggregation and limiting for every leaderboard type.
+    attended_events: dict[str, set[int]] = {}
+    for row in rows:
+        attended_events.setdefault(str(row["discord_id"]), set()).add(int(row["event_id"]))
+
+    eligible_players = {
+        discord_id
+        for discord_id, events in attended_events.items()
+        if len(events) >= int(draft.min_attends)
+    }
+    rows = [row for row in rows if str(row["discord_id"]) in eligible_players]
+
     leaderboard_type = str(draft.leaderboard_type or "")
     limit = max(1, min(500, int(draft.length or 25)))
 
@@ -401,7 +415,6 @@ def build_leaderboard_rows(
                 detail=f"{int(value['attempts'])} attempts",
             )
             for value in totals.values()
-            if int(value["attempts"]) >= int(draft.min_wires)
         ]
 
         return sorted(
@@ -629,7 +642,7 @@ def build_result_embed(
         description=(
             f"**Dates:** {draft.start_date.isoformat()} → {draft.end_date.isoformat()}\n"
             f"**Event Types:** {draft.event_type_label()}\n"
-            f"**Min Wires:** {draft.min_wires}\n"
+            f"**Min Attends:** {draft.min_attends}\n"
             f"**Rows:** {len(rows)} requested / {len(visible_lines)} displayed"
             f"{hidden_note}\n\n"
             f"{code_block_from_lines(visible_lines)}"
@@ -655,7 +668,7 @@ def build_export_text(
         f"Dates: {draft.start_date.isoformat()} -> {draft.end_date.isoformat()}",
         f"Event Types: {draft.event_type_label()}",
         f"Visibility: {draft.visibility_label()}",
-        f"Min Wires: {draft.min_wires}",
+        f"Min Attends: {draft.min_attends}",
         f"Rows: {len(rows)}",
         "",
         *leaderboard_lines(draft, rows),
@@ -925,18 +938,18 @@ class LeaderboardSettingsModal(discord.ui.Modal):
             default=str(parent_view.draft.length),
             placeholder="25",
         )
-        self.min_wires_input = discord.ui.TextInput(
-            label="Min Wires",
+        self.min_attends_input = discord.ui.TextInput(
+            label="Min Attends",
             required=False,
             max_length=4,
-            default=str(parent_view.draft.min_wires),
+            default=str(parent_view.draft.min_attends),
             placeholder="8",
         )
 
         self.add_item(self.start_date_input)
         self.add_item(self.end_date_input)
         self.add_item(self.length_input)
-        self.add_item(self.min_wires_input)
+        self.add_item(self.min_attends_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -955,14 +968,14 @@ class LeaderboardSettingsModal(discord.ui.Modal):
                 if str(self.length_input.value or "").strip()
                 else 25
             )
-            min_wires = (
-                int(str(self.min_wires_input.value).strip())
-                if str(self.min_wires_input.value or "").strip()
+            min_attends = (
+                int(str(self.min_attends_input.value).strip())
+                if str(self.min_attends_input.value or "").strip()
                 else 8
             )
         except Exception:
             await interaction.response.send_message(
-                "Settings dates must use `YYYY-MM-DD`, `all`, or `now`; length and min wires must be whole numbers.",
+                "Settings dates must use `YYYY-MM-DD`, `all`, or `now`; length and min attends must be whole numbers.",
                 ephemeral=True,
             )
             return
@@ -981,9 +994,9 @@ class LeaderboardSettingsModal(discord.ui.Modal):
             )
             return
 
-        if min_wires < 0 or min_wires > 500:
+        if min_attends < 0 or min_attends > 500:
             await interaction.response.send_message(
-                "Min wires must be between 0 and 500.",
+                "Min attends must be between 0 and 500.",
                 ephemeral=True,
             )
             return
@@ -991,7 +1004,7 @@ class LeaderboardSettingsModal(discord.ui.Modal):
         self.parent_view.draft.start_date = start
         self.parent_view.draft.end_date = end
         self.parent_view.draft.length = length
-        self.parent_view.draft.min_wires = min_wires
+        self.parent_view.draft.min_attends = min_attends
 
         await self.parent_view.refresh(interaction)
 

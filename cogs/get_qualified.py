@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
+from services.permission_service import configured_role_ids, instructor_role_ids
 from discord import app_commands
 from discord.ext import commands
 
 from database import get_connection, ensure_user_settings_schema
 from config import (
     AIRCRAFT_OPTIONS,
+    GUILD_ID,
     INSTRUCTOR_ROLE,
     MIN_VTOL_HOURS,
     MISSION_QUALIFIED_ROLE,
@@ -42,6 +44,36 @@ from services.private_view_service import (
     bind_private_view,
     bind_view_to_original_response,
 )
+
+
+try:
+    from config import QUAL_STUDY_CHANNEL_ID, QUAL_STUDY_MESSAGE_ID
+except ImportError:
+    QUAL_STUDY_CHANNEL_ID = 0
+    QUAL_STUDY_MESSAGE_ID = 0
+
+
+def qualification_study_jump_url() -> str | None:
+    try:
+        guild = int(GUILD_ID or 0)
+        channel = int(QUAL_STUDY_CHANNEL_ID or 0)
+        message = int(QUAL_STUDY_MESSAGE_ID or 0)
+    except (TypeError, ValueError):
+        return None
+    if min(guild, channel, message) <= 0:
+        return None
+    return f"https://discord.com/channels/{guild}/{channel}/{message}"
+
+
+def add_qualification_study_button(view, *, row: int) -> None:
+    url = qualification_study_jump_url()
+    if url:
+        view.add_item(discord.ui.Button(
+            label="Study Materials",
+            style=discord.ButtonStyle.link,
+            url=url,
+            row=row,
+        ))
 
 
 active_qualification_requests: dict[int, QualificationRequestDraft] = {}
@@ -154,11 +186,16 @@ def time_index(value: str | None) -> int | None:
     return None
 
 
-def instructor_mention() -> str:
-    if INSTRUCTOR_ROLE:
-        return f"<@&{INSTRUCTOR_ROLE}>"
+def instructor_ping_role_id() -> int | None:
+    # Permissions use every configured role, but the ping follows config order.
+    first_role = INSTRUCTOR_ROLE
+    if isinstance(first_role, (list, tuple)):
+        first_role = first_role[0] if first_role else None
+    return next(iter(configured_role_ids((first_role,))), None)
 
-    return "@instructor"
+
+def instructor_mention(role_id: int | None) -> str:
+    return f"<@&{role_id}>" if role_id else "@instructor"
 
 
 def parse_notification_time(value: str | None, default: str) -> int:
@@ -244,13 +281,47 @@ def applicant_server_display_text(applicant: discord.abc.User) -> str:
     return "\n".join(lines) if lines else "Not available"
 
 
+
+def instructor_availability_window(draft, instructor_timezone: str | None) -> str | None:
+    if not draft.availability_start or not draft.availability_end or not draft.timezone:
+        return None
+    try:
+        applicant_zone = safe_zoneinfo(draft.timezone)
+        instructor_zone = safe_zoneinfo(instructor_timezone)
+        local_now = datetime.now(applicant_zone)
+        start_hour, start_minute = map(int, draft.availability_start.split(":"))
+        end_hour, end_minute = map(int, draft.availability_end.split(":"))
+        start = local_now.replace(hour=start_hour, minute=start_minute, second=0, microsecond=0)
+        end = local_now.replace(hour=end_hour, minute=end_minute, second=0, microsecond=0)
+        if end < start:
+            end += timedelta(days=1)
+        applicant_date = start.date()
+
+        def label(value):
+            converted = value.astimezone(instructor_zone)
+            text = converted.strftime("%I:%M %p" if converted.minute else "%I %p").lstrip("0")
+            day_offset = (converted.date() - applicant_date).days
+            if day_offset < 0:
+                text += " (previous day)"
+            elif day_offset > 0:
+                text += " (next day)"
+            return text
+
+        return f"{label(start)} → {label(end)}"
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        return None
+
+
 def build_instructor_notification_embed(
     *,
     applicant: discord.abc.User,
     request_id: int,
     draft: QualificationRequestDraft,
     guild: discord.Guild,
+    instructor_timezone: str | None = None,
 ) -> discord.Embed:
+    instructor_window = instructor_availability_window(draft, instructor_timezone)
+    your_time = f" (Your time: {instructor_window})" if instructor_window else ""
     embed = discord.Embed(
         title="New Qualification Request",
         description=(
@@ -304,7 +375,7 @@ def build_instructor_notification_embed(
         value=(
             f"Days: **{draft.dotw or 'Not set'}**\n"
             f"Time Zone: **{draft.timezone or 'Not set'}**\n"
-            f"Hours: **{time_label(draft.availability_start)} → {time_label(draft.availability_end)}**"
+            f"Hours: **{time_label(draft.availability_start)} → {time_label(draft.availability_end)}**{your_time}"
         ),
         inline=False,
     )
@@ -320,23 +391,18 @@ async def notify_instructors_of_new_qual_request(
 ) -> None:
     guild = interaction.guild
 
-    if guild is None or not INSTRUCTOR_ROLE:
+    if guild is None:
         return
 
-    role = guild.get_role(int(INSTRUCTOR_ROLE))
-
-    if role is None:
-        return
+    # An instructor may hold several eligible roles; send only one DM each.
+    members_by_id = {}
+    for role_id in instructor_role_ids():
+        role = guild.get_role(role_id)
+        if role is not None:
+            members_by_id.update((member.id, member) for member in role.members)
 
     settings_by_id = instructor_notification_settings()
-    embed = build_instructor_notification_embed(
-        applicant=interaction.user,
-        request_id=request_id,
-        draft=draft,
-        guild=guild,
-    )
-
-    for member in list(role.members):
+    for member in members_by_id.values():
         if member.bot:
             continue
 
@@ -352,6 +418,13 @@ async def notify_instructors_of_new_qual_request(
         ):
             continue
 
+        embed = build_instructor_notification_embed(
+            applicant=interaction.user,
+            request_id=request_id,
+            draft=draft,
+            guild=guild,
+            instructor_timezone=settings.get("timezone"),
+        )
         try:
             await member.send(embed=embed)
         except (discord.Forbidden, discord.HTTPException):
@@ -403,7 +476,7 @@ def build_application_status_block(draft: QualificationRequestDraft) -> str:
             is_set=draft.hours is not None,
         ),
         ansi_status_value(
-            "Age",
+            "Age 13 or older",
             bool_text(draft.of_age),
             is_set=draft.of_age is not None,
         ),
@@ -446,7 +519,7 @@ def page_body_text(page: int) -> str:
             "**Availability**\n"
             "Tell us your timezone and when you are usually available for a qualification.\n\n"
             f"If you are available outside your submitted time, no worries. You can still ping "
-            f"{instructor_mention()} and an instructor can respond if anyone is free."
+            f"{instructor_mention(instructor_ping_role_id())} and an instructor can respond if anyone is free."
         )
 
     return (
@@ -596,6 +669,18 @@ class BaseRequestView(BaseOwnerView):
         super().__init__(owner_id=owner_id, timeout=timeout)
         self.draft = draft
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not await super().interaction_check(interaction):
+            return False
+        if active_qualification_requests.get(self.owner_id) is self.draft:
+            return True
+
+        await interaction.response.send_message(
+            "This application is closed. Run /get qualified to open your current request.",
+            ephemeral=True,
+        )
+        return False
+
 
 def ready_now_cooldown_key(user_id: int | str) -> str:
     return f"get_qualified_ready_now:{user_id}"
@@ -614,6 +699,7 @@ class ExistingRequestView(BaseOwnerView):
         self.add_item(CancelExistingRequestButton(existing_request))
         self.add_item(AdjustAvailabilityButton(existing_request))
         self.add_item(DismissMessageButton())
+        add_qualification_study_button(self, row=1)
 
 
 class SubmittedRequestView(BaseOwnerView):
@@ -629,6 +715,7 @@ class SubmittedRequestView(BaseOwnerView):
         self.add_item(CancelSubmittedRequestButton(existing_request))
         self.add_item(AdjustAvailabilityButton(existing_request))
         self.add_item(DismissMessageButton())
+        add_qualification_study_button(self, row=1)
 
 
 class CancelSubmittedRequestButton(discord.ui.Button):
@@ -702,11 +789,12 @@ class ReadyNowButton(discord.ui.Button):
             )
             return
 
+        role_id = instructor_ping_role_id()
         await interaction.channel.send(
-            f"{instructor_mention()} {interaction.user.mention} is ready to be qualified!",
+            f"{instructor_mention(role_id)} {interaction.user.mention} is ready to be qualified!",
             allowed_mentions=discord.AllowedMentions(
                 users=True,
-                roles=True,
+                roles=[discord.Object(id=role_id)] if role_id else False,
                 everyone=False,
             ),
         )
@@ -1083,6 +1171,7 @@ class RequestPageOneView(BaseRequestView):
 
         self.add_item(CancelButton(draft, row=4))
         self.add_item(PageOneNextButton(draft))
+        add_qualification_study_button(self, row=4)
 
     async def refresh(self, interaction: discord.Interaction):
         await interaction.response.edit_message(
@@ -1103,6 +1192,7 @@ class RequestPageTwoView(BaseRequestView):
         self.add_item(PageTwoBackButton(draft))
         self.add_item(CancelButton(draft, row=4))
         self.add_item(PageTwoNextButton(draft))
+        add_qualification_study_button(self, row=4)
 
     async def refresh(self, interaction: discord.Interaction):
         await interaction.response.edit_message(
@@ -1120,6 +1210,7 @@ class RequestPageThreeView(BaseRequestView):
         self.add_item(PageThreeBackButton(draft))
         self.add_item(CancelButton(draft, row=4))
         self.add_item(SubmitRequestButton(draft))
+        add_qualification_study_button(self, row=4)
 
     async def refresh(self, interaction: discord.Interaction):
         await interaction.response.edit_message(
@@ -1184,7 +1275,10 @@ class SetVTOLHoursButton(discord.ui.Button):
     def __init__(self, draft: QualificationRequestDraft):
         super().__init__(
             label="Set VTOL Hours",
-            style=discord.ButtonStyle.primary,
+            style=(
+                discord.ButtonStyle.danger if draft.hours is None
+                else discord.ButtonStyle.primary
+            ),
             row=0,
         )
         self.draft = draft
@@ -1595,14 +1689,16 @@ class PageThreeBackButton(discord.ui.Button):
 
 
 class SubmitRequestButton(discord.ui.Button):
-    def __init__(self, draft: QualificationRequestDraft):
+    def __init__(
+        self, draft: QualificationRequestDraft, *, label: str = "Submit", row: int = 4,
+    ):
         errors = draft.validate()
 
         super().__init__(
-            label="Submit",
+            label=label,
             style=discord.ButtonStyle.success,
             disabled=bool(errors),
-            row=4,
+            row=row,
         )
         self.draft = draft
 
@@ -1617,7 +1713,25 @@ class SubmitRequestButton(discord.ui.Button):
             )
             return
 
+        if member_has_role(interaction.user, MISSION_QUALIFIED_ROLE):
+            await interaction.response.send_message(
+                "You are already Mission Qualified.",
+                ephemeral=True,
+            )
+            return
+
         try:
+            existing = get_existing_pending_or_mia_request(self.draft.discord_id)
+            if existing is not None:
+                active_qualification_requests.pop(interaction.user.id, None)
+                await interaction.response.edit_message(
+                    embed=discord.Embed(
+                        title="Qualification Application Already Submitted",
+                        description="Use the controls below to manage your existing request.",
+                    ),
+                    view=ExistingRequestView(interaction.user.id, existing),
+                )
+                return
             request_id = create_request_qual_in_db(self.draft)
         except Exception as error:
             await interaction.response.send_message(
@@ -1651,17 +1765,17 @@ class SubmitRequestButton(discord.ui.Button):
             updated_at=0,
         )
 
-        await interaction.response.edit_message(
-            embed=embed,
-            view=SubmittedRequestView(interaction.user.id, submitted_request),
-        )
-
         asyncio.create_task(
             notify_instructors_of_new_qual_request(
                 interaction,
                 request_id=request_id,
                 draft=self.draft,
             )
+        )
+
+        await interaction.response.edit_message(
+            embed=embed,
+            view=SubmittedRequestView(interaction.user.id, submitted_request),
         )
 
 
@@ -1683,6 +1797,143 @@ class CancelButton(discord.ui.Button):
             view=None,
         )
 
+
+
+def can_use_application_forms() -> bool:
+    # A modal select takes at most 25 options. Keep the paged picker for
+    # custom time lists that depend on filtering end times after selecting a start.
+    return (
+        getattr(discord.ui, "Label", None) is not None
+        and 2 <= len(TIME_OPTIONS) <= 26
+        and bool(configured_aircraft_names())
+        and bool(REFERRAL_OPTIONS)
+        and bool(timezone_select_options(TIMEZONE_OPTIONS, None))
+    )
+
+
+def build_application_embed(
+    draft: QualificationRequestDraft, error: str | None = None,
+) -> discord.Embed:
+    description = build_application_status_block(draft) + "\n"
+    if error:
+        description += f"**{error}**\n\n"
+    if draft.validate():
+        description += "Complete **Application Details** and **Availability** in either order."
+    else:
+        description += "Review your answers above, then press **Submit Application**."
+    return discord.Embed(title="Get Mission Qualified", description=description)
+
+
+class QualificationApplicationView(BaseRequestView):
+    def __init__(self, owner_id: int, draft: QualificationRequestDraft):
+        super().__init__(owner_id, draft)
+        self.add_item(SubmitRequestButton(draft, label="Submit Application", row=1))
+        self.add_item(CancelButton(draft, row=1))
+        add_qualification_study_button(self, row=1)
+
+    @discord.ui.button(label="Application Details", style=discord.ButtonStyle.primary, row=0)
+    async def application_details(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(QualificationDetailsModal(self))
+
+    @discord.ui.button(label="Availability", style=discord.ButtonStyle.primary, row=0)
+    async def availability(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(QualificationAvailabilityModal(self))
+
+
+class QualificationApplicationModal(discord.ui.Modal):
+    def __init__(self, view: QualificationApplicationView, *, title: str):
+        super().__init__(title=title, timeout=view.timeout)
+        self.application_view = view
+        self.draft = view.draft
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not await self.application_view.interaction_check(interaction):
+            return False
+        if not self.application_view.is_finished():
+            return True
+
+        await interaction.response.send_message(
+            "Open the form again from your current application.",
+            ephemeral=True,
+        )
+        return False
+
+    def add_select(
+        self, label: str, options: list[discord.SelectOption], *, max_values: int = 1,
+    ) -> discord.ui.Select:
+        select = discord.ui.Select(options=options, max_values=max_values)
+        self.add_item(discord.ui.Label(text=label, component=select))
+        return select
+
+    async def refresh(self, interaction: discord.Interaction, *, error: str | None = None):
+        view = QualificationApplicationView(interaction.user.id, self.draft)
+        self.application_view.stop()
+        await interaction.response.edit_message(
+            embed=build_application_embed(self.draft, error),
+            view=bind_private_view(view, interaction.message),
+        )
+
+
+class QualificationDetailsModal(QualificationApplicationModal):
+    def __init__(self, view: QualificationApplicationView):
+        super().__init__(view, title="Qualification Application Details")
+        draft = self.draft
+        self.hours_input = discord.ui.TextInput(
+            placeholder="Example: 42.5",
+            default=format_hours(draft.hours) if draft.hours is not None else None,
+            max_length=12,
+        )
+        self.add_item(discord.ui.Label(text="VTOL VR hours", component=self.hours_input))
+        self.age = self.add_select("Are you 13 or older?", AgeSelect(draft).options)
+        self.aircraft = self.add_select("Favorite airframe", PreferredAircraftSelect(draft).options)
+        self.referral = self.add_select("How did you hear about us?", ReferralSelect(draft).options)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        draft = self.draft
+        draft.of_age = self.age.values[0] == "1"
+        draft.preferred_aircraft = self.aircraft.values[0]
+        draft.referral = self.referral.values[0]
+        draft.min_requirements = None
+        try:
+            hours = float(self.hours_input.value.strip().replace(",", ""))
+        except ValueError:
+            hours = None
+        if hours is None or not 0 <= hours <= 10000:
+            draft.hours = None
+            await self.refresh(interaction, error="Enter VTOL VR hours between 0 and 10,000.")
+            return
+
+        draft.hours = hours
+        await self.refresh(interaction)
+
+
+class QualificationAvailabilityModal(QualificationApplicationModal):
+    def __init__(self, view: QualificationApplicationView):
+        super().__init__(view, title="Qualification Availability")
+        draft = self.draft
+        self.days = self.add_select("Available days", DaysOfWeekSelect(draft).options, max_values=7)
+        self.timezone = self.add_select("Time zone", timezone_select_options(TIMEZONE_OPTIONS, draft.timezone))
+        self.start = self.add_select("Start time", [
+            discord.SelectOption(label=label, value=value, default=value == draft.availability_start)
+            for label, value in TIME_OPTIONS[:-1]
+        ])
+        self.end = self.add_select("End time", [
+            discord.SelectOption(label=label, value=value, default=value == draft.availability_end)
+            for label, value in TIME_OPTIONS[1:]
+        ])
+
+    async def on_submit(self, interaction: discord.Interaction):
+        draft = self.draft
+        draft.dotw = ", ".join(value for _, value in DAYS_OF_WEEK if value in self.days.values)
+        draft.timezone = self.timezone.values[0]
+        draft.availability_start = self.start.values[0]
+        draft.availability_end = self.end.values[0]
+        if time_index(draft.availability_end) <= time_index(draft.availability_start):
+            draft.availability_end = None
+            await self.refresh(interaction, error="Choose an end time later than the start time.")
+            return
+
+        await self.refresh(interaction)
 
 
 async def start_request_qualification_wizard(interaction: discord.Interaction):
@@ -1734,6 +1985,12 @@ async def start_request_qualification_wizard(interaction: discord.Interaction):
     )
 
     active_qualification_requests[interaction.user.id] = draft
+
+    if can_use_application_forms():
+        view = QualificationApplicationView(interaction.user.id, draft)
+        await send_qualification_response(interaction, embed=build_application_embed(draft), view=view)
+        await bind_view_to_original_response(interaction, view)
+        return
 
     await send_qualification_response(
         interaction,
